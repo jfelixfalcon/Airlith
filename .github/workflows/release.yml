@@ -43,6 +43,8 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@v5
+        with:
+          version: "v3.17.3"
 
       - name: Verify Helm templates
         run: |
@@ -80,6 +82,8 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@v5
+        with:
+          version: "v3.17.3"
 
       - name: Build TESSERA server binaries (linux/amd64 + linux/arm64 DGX Spark)
         working-directory: tessera/runtime
@@ -271,6 +275,8 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@v5
+        with:
+          version: "v3.17.3"
 
       - name: Login & push Helm OCI chart to GHCR
         env:

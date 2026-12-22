@@ -160,6 +160,8 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@v5
+        with:
+          version: "v3.17.3"
 
       - name: Lint and render all 9 presets (Option 1 + Option 2 + Hardened Prod)
         run: |

@@ -2,17 +2,36 @@
 # ==============================================================================
 # TESSERA v0.6.0 Slim Multi-Arch Container (linux/amd64 + linux/arm64 DGX Spark!)
 # - ZERO Python, ZERO PyTorch, ZERO CUDA Toolkit, ZERO cuBLAS/cuDNN, ZERO LLVM!
-# - Builds pure-Rust binary in rust:1.88-slim and copies ONLY the binary +
-#   minimal glibc dynamic loader (~7.5 MB) needed to dlopen("libcuda.so.1") into
-#   FROM scratch! Supports both x86_64 and aarch64 (NVIDIA DGX Spark GB10 / Jetson).
+# - Natively cross-compiles pure-Rust binary on $BUILDPLATFORM (15s for arm64 —
+#   zero QEMU Rust compilation!) and copies ONLY the ~1.5-1.8 MB binary +
+#   minimal target-arch glibc dynamic loader (~7.4 MB total) into FROM scratch!
 # ==============================================================================
-FROM rust:1.88-slim AS builder
+FROM --platform=$BUILDPLATFORM rust:1.88-slim AS builder
 
+ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml ./
 COPY src ./src
 
-RUN cargo build --release \
+RUN set -eu \
+    && if [ "$TARGETARCH" = "arm64" ]; then \
+         DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+         && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+         && rm -rf /var/lib/apt/lists/* \
+         && rustup target add aarch64-unknown-linux-gnu \
+         && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+              cargo build --release --target aarch64-unknown-linux-gnu \
+         && cp target/aarch64-unknown-linux-gnu/release/tessera-server /tessera-server; \
+       else \
+         cargo build --release \
+         && cp target/release/tessera-server /tessera-server; \
+       fi \
+    && ls -lh /tessera-server
+
+FROM --platform=$TARGETPLATFORM debian:bookworm-slim AS sysroot
+
+RUN set -eu \
     && ARCH="$(uname -m)" \
     && if [ "$ARCH" = "aarch64" ]; then \
          TRIPLET="aarch64-linux-gnu"; \
@@ -25,7 +44,6 @@ RUN cargo build --release \
        fi \
     && mkdir -p "/rootfs/lib/${TRIPLET}" /rootfs/lib /rootfs/lib64 /rootfs/models /rootfs/cache/tessera /rootfs/cache/nv /rootfs/tmp \
     && chmod -R 0777 /rootfs/cache /rootfs/tmp \
-    && cp target/release/tessera-server /rootfs/tessera-server \
     && cp -L "$LOADER_SRC" "$LOADER_DST" \
     && for lib in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1; do \
          for dir in "/lib/${TRIPLET}" "/usr/lib/${TRIPLET}"; do \
@@ -35,14 +53,15 @@ RUN cargo build --release \
            fi; \
          done; \
        done \
-    && ls -lh /rootfs/tessera-server "/rootfs/lib/${TRIPLET}/"
+    && ls -lh "/rootfs/lib/${TRIPLET}/"
 
 FROM scratch
 LABEL org.opencontainers.image.title="tessera-zero-sdk" \
       org.opencontainers.image.description="TESSERA Zero-SDK Driver-Direct LLM Inference Engine (Slim FROM scratch)" \
       org.opencontainers.image.source="https://github.com/jfelixfalcon/TESSERA" \
       org.opencontainers.image.licenses="Apache-2.0"
-COPY --from=builder /rootfs /
+COPY --from=sysroot /rootfs /
+COPY --from=builder /tessera-server /tessera-server
 ENV LD_LIBRARY_PATH=/host-nvidia-libs:/lib/x86_64-linux-gnu:/lib/aarch64-linux-gnu \
     CUDA_CACHE_PATH=/cache/nv \
     CUDA_CACHE_MAXSIZE=2147483648
