@@ -1,0 +1,21 @@
+# Profile B: Ultra-Thin Edge Native (llama.cpp Vulkan SPIR-V / CUDA PTX-JIT)
+engine:
+  profile: "edge-native"
+  image:
+    repository: "airgap-registry:5000/ai/edge-llama-vulkan"
+    tag: "v1"
+  port: 8080
+  llama:
+    ctxSize: 4096
+    parallelSlots: 4
+    nGpuLayers: 99
+
+hardware:
+  vendor: "vulkan"
+  resourceName: ""
+  gpuCount: 0
+  shmSize: "1Gi"
+
+jitCache:
+  enabled: true
+  engineTag: "edge-llama-vulkan-v1"

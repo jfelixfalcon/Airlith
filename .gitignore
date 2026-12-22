@@ -1,0 +1,43 @@
+# Local air-gap lab artifacts, models, caches, and host driver staging
+.lab-*/
+.lab-*.yaml
+
+# Build outputs & release bundles
+bin/
+dist/
+target/
+tessera/runtime/target/
+*.tar
+*.tar.zst
+*.tar.gz
+*.tgz
+
+# Large model weights, compiled shaders & quantized caches
+*.safetensors
+*.gguf
+*.tq4
+*.spv
+*.ptx
+*.bin
+
+# Python & tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Security scan reports & local secrets/env
+trivy-results.sarif
+.env
+.env.*
+*.pem
+*.key
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

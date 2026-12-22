@@ -1,0 +1,42 @@
+# Option 2 (TESSERA Multi-Vendor Zero-SDK) — AMD Radeon / Intel Xe & UHD Preset
+# Uses the EXACT SAME OCI image digest as values-tessera.yaml (NVIDIA)!
+# - ZERO ROCm SDK, ZERO HIP, ZERO Intel oneAPI, ZERO PyTorch, ZERO Python!
+# - Auto-detects AMD RADV (Navi/RDNA) or Intel ANV (Arc/UHD) via /dev/dri and emits native SPIR-V 1.3.
+engine:
+  profile: "tessera"
+  image:
+    repository: "airgap-registry:5000/ai/tessera-zero-sdk"
+    tag: "v0.6.0-universal"
+  port: 8090
+  extraArgs:
+    - "--backend"
+    - "auto"
+    - "--quant"
+    - "int4"
+    - "--max-batch-size"
+    - "16"
+  vllm:
+    maxModelLen: 2048
+
+model:
+  path: "/models/Qwen2.5-0.5B-Instruct"
+  servedName: "qwen2.5-0.5b"
+
+jitCache:
+  enabled: true
+  image:
+    repository: "airgap-registry:5000/ai/jit-cache-sync"
+    tag: "v0.1.2"
+  engineTag: "tessera-v0.6.0"
+
+hardware:
+  vendor: "amd" # or "intel"
+  # Set resourceName to "amd.com/gpu" or "gpu.intel.com/xe" if using a Kubernetes GPU device plugin,
+  # OR leave empty and enable hostGpuPassthrough.driDevices=true on bare-metal / K3s / kind nodes.
+  resourceName: ""
+  gpuCount: 0
+  hostGpuPassthrough:
+    enabled: true
+    nvidiaDevices: false
+    driDevices: true
+  shmSize: "1Gi"

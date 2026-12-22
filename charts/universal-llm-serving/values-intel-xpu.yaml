@@ -1,0 +1,16 @@
+# Intel XPU / Arc / Data Center GPU Max JIT Preset
+engine:
+  profile: "vllm-jit"
+  image:
+    repository: "airgap-registry:5000/ai/vllm-jit-intel"
+    tag: "v0.35.0-r1"
+  vllm:
+    attentionBackend: "TRITON_ATTN"
+    gpuMemoryUtilization: "0.85"
+    maxModelLen: 4096
+
+hardware:
+  vendor: "intel"
+  resourceName: "gpu.intel.com/xe"
+  gpuCount: 1
+  shmSize: "4Gi"

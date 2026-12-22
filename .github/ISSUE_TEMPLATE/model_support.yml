@@ -1,0 +1,24 @@
+name: Model Architecture Request
+description: Request .tgraph v2 cartridge support for a new open-source model family
+title: "[Model]: "
+labels: ["model-support", "enhancement"]
+body:
+  - type: input
+    id: model_id
+    attributes:
+      label: Hugging Face Model ID
+      placeholder: "e.g., meta-llama/Llama-4-Scout-17B-16E-Instruct"
+    validations:
+      required: true
+  - type: input
+    id: arch
+    attributes:
+      label: Architecture Class (from config.json)
+      placeholder: "e.g., Llama4ForConditionalGeneration"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Special Architectural Features
+      placeholder: "e.g., MoE routing details, sliding window, RoPE variant, special norms, tokenizer type"

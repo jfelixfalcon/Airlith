@@ -1,0 +1,40 @@
+TESSERA — Zero-SDK Multi-Vendor Air-Gapped LLM Serving Engine
+Copyright 2026 Juan Felix Falcon (jfelixfalcon) and TESSERA Contributors.
+
+This product includes software developed by the TESSERA project
+(https://github.com/jfelixfalcon/TESSERA).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+========================================================================
+Third-Party Components and Specifications
+========================================================================
+
+1. TESSERA Rust Runtime (`tessera/runtime/`):
+   - Uses `libc` (MIT OR Apache-2.0), `serde` (MIT OR Apache-2.0), and
+     `serde_json` (MIT OR Apache-2.0).
+   - Emits PTX 8.0 assembly and Khronos SPIR-V 1.3 binary modules from
+     scratch in Rust, dynamically binding only to host-provided GPU
+     drivers (`libcuda.so.1` or `libvulkan.so.1`) via `dlopen`.
+   - Universal container images (`Dockerfile.universal`) include Debian
+     `libvulkan1` and `mesa-vulkan-drivers` (MIT / Apache-2.0 / Khronos)
+     for plug-and-play AMD RADV and Intel ANV execution without ROCm or
+     oneAPI SDKs.
+
+2. Air-Gap Go CLIs (`tools/airgap-sync/`, `tools/jit-cache-sync/`):
+   - Zero third-party Go module dependencies (Go standard library only).
+
+3. Optional Reference Profiles (`docker/vllm-jit/`, `docker/edge-native/`):
+   - Option 1 Dockerfiles build modular air-gapped images wrapping
+     upstream vLLM (Apache-2.0) and llama.cpp (MIT) for teams requiring
+     side-by-side compatibility with PyTorch VLMs, LoRA, or GGUF weights.

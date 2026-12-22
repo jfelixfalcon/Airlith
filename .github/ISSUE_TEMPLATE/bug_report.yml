@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a bug in TESSERA runtime, cartridge exporter, Go CLIs, or Helm chart
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - TESSERA Runtime (CUDA PTX)
+        - TESSERA Runtime (Vulkan SPIR-V)
+        - Cartridge Exporter (export_tgraph.py)
+        - Universal Helm Chart
+        - airgap-sync / jit-cache-sync CLI
+        - Option 1 (vllm-jit / edge-llama)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Image Tag
+      placeholder: "e.g., v0.6.0-universal"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU / Driver / Architecture
+      placeholder: "e.g., AMD RX 7900 XT (RADV, Mesa 25.0) / NVIDIA RTX 4090 (570.x) / DGX Spark ARM64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce
+      placeholder: Describe what happened and exact commands to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      render: shell

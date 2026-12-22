@@ -1,0 +1,78 @@
+name: Option 1 Images (Modular vLLM-JIT & Edge llama.cpp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to publish (e.g., v0.6.0)"
+        required: true
+        default: "v0.6.0"
+        type: string
+      profile:
+        description: "Which Option 1 image(s) to build and publish"
+        required: true
+        default: "edge-vulkan"
+        type: choice
+        options:
+          - edge-vulkan
+          - edge-cuda-ptx
+          - all-edge
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/jfelixfalcon/tessera
+
+jobs:
+  build-option1-edge:
+    name: Build & Push Option 1 Edge Images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push edge-llama-vulkan
+        if: inputs.profile == 'edge-vulkan' || inputs.profile == 'all-edge'
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/edge-native
+          file: docker/edge-native/llama-vulkan.Dockerfile
+          push: true
+          provenance: true
+          sbom: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/edge-llama-vulkan:${{ inputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/edge-llama-vulkan:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/jfelixfalcon/TESSERA
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build & push edge-llama-cuda-ptx
+        if: inputs.profile == 'edge-cuda-ptx' || inputs.profile == 'all-edge'
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/edge-native
+          file: docker/edge-native/llama-cuda-minimal.Dockerfile
+          push: true
+          provenance: true
+          sbom: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/edge-llama-cuda-ptx:${{ inputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/edge-llama-cuda-ptx:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/jfelixfalcon/TESSERA
+            org.opencontainers.image.licenses=Apache-2.0

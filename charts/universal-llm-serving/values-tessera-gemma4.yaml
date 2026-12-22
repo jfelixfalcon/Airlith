@@ -1,0 +1,36 @@
+# Option 2 (TESSERA v0.6.0 Universal Zero-SDK) — Google Gemma 4 Preset (E2B / E4B / 26B-A4B / 31B)
+# Runs Google Gemma 4 on NVIDIA (PTX 8.0), AMD Radeon (Vulkan SPIR-V), or Intel Xe/UHD (Vulkan SPIR-V)
+# with ZERO CUDA SDK, ZERO ROCm SDK, ZERO Python, zero-copy mmap host PLE, 2x-compact BF16 KV cache,
+# persistent `.tq4` quantized weight cache, and full OpenAI sampling + JSON Schema FSM + tool calling!
+engine:
+  profile: "tessera"
+  image:
+    repository: "airgap-registry:5000/ai/tessera-zero-sdk"
+    tag: "v0.6.0-universal"
+  port: 8090
+  extraArgs:
+    - "--backend"
+    - "auto"
+    - "--quant"
+    - "int4"
+    - "--max-batch-size"
+    - "16"
+  vllm:
+    maxModelLen: 2048
+
+model:
+  path: "/models/gemma-4-E2B-it"
+  servedName: "gemma-4-e2b-it"
+
+jitCache:
+  enabled: true
+  image:
+    repository: "airgap-registry:5000/ai/jit-cache-sync"
+    tag: "v0.1.2"
+  engineTag: "tessera-v0.6.0"
+
+hardware:
+  vendor: "nvidia" # Set to "amd" or "intel" (and enable hostGpuPassthrough.driDevices) for non-NVIDIA nodes
+  resourceName: "nvidia.com/gpu"
+  gpuCount: 1
+  shmSize: "1Gi"

@@ -1,0 +1,332 @@
+name: Release Artifacts & Multi-Arch Images
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g., v0.6.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/jfelixfalcon/tessera
+
+jobs:
+  resolve-tag:
+    name: Resolve Release Version & Pre-Flight Gates
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Releasing tag=${TAG}, semver=${VER}"
+
+      - name: Lint Universal Helm Chart
+        uses: azure/setup-helm@v4
+
+      - name: Verify Helm templates
+        run: |
+          helm lint --strict charts/universal-llm-serving
+          make lint-chart
+
+  build-binaries-and-bundles:
+    name: Cross-Compile Binaries, Shaders, Toolkit & Helm Chart
+    runs-on: ubuntu-latest
+    needs: resolve-tag
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust (x86_64 + aarch64 cross targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tessera/runtime
+
+      - name: Install ARM64 cross-linker & spirv-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu spirv-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Build TESSERA server binaries (linux/amd64 + linux/arm64 DGX Spark)
+        working-directory: tessera/runtime
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --target aarch64-unknown-linux-gnu
+          ls -lh target/x86_64-unknown-linux-gnu/release/tessera-server \
+                 target/aarch64-unknown-linux-gnu/release/tessera-server
+
+      - name: Synthesize & validate 100% of SPIR-V 1.3 shaders
+        run: |
+          mkdir -p /tmp/release-spv
+          ./tessera/runtime/target/x86_64-unknown-linux-gnu/release/tessera-server --dump-spv /tmp/release-spv
+          for f in /tmp/release-spv/*.spv; do
+            spirv-val --target-env vulkan1.2 "$f"
+          done
+
+      - name: Package all release tarballs & Helm Chart
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          mkdir -p dist
+
+          # 1. TESSERA Rust Engine Tarballs (amd64 & arm64)
+          for pair in "amd64:x86_64-unknown-linux-gnu" "arm64:aarch64-unknown-linux-gnu"; do
+            arch="${pair%%:*}"
+            triple="${pair##*:}"
+            stage="/tmp/stage-tessera-$arch"
+            rm -rf "$stage" && mkdir -p "$stage"
+            cp "tessera/runtime/target/$triple/release/tessera-server" "$stage/"
+            cp LICENSE NOTICE README.md "$stage/"
+            tar -czf "dist/tessera-server-${TAG}-linux-${arch}.tar.gz" -C "$stage" .
+          done
+
+          # 2. Go Air-Gap CLIs (linux/darwin × amd64/arm64)
+          for target in "linux:amd64" "linux:arm64" "darwin:amd64" "darwin:arm64"; do
+            goos="${target%%:*}"
+            goarch="${target##*:}"
+            stage="/tmp/stage-airgap-${goos}-${goarch}"
+            rm -rf "$stage" && mkdir -p "$stage"
+            (cd tools/airgap-sync && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "$stage/airgap-sync" .)
+            cp LICENSE NOTICE "$stage/"
+            tar -czf "dist/airgap-sync-${TAG}-${goos}-${goarch}.tar.gz" -C "$stage" .
+          done
+
+          for goarch in amd64 arm64; do
+            stage="/tmp/stage-jit-${goarch}"
+            rm -rf "$stage" && mkdir -p "$stage"
+            (cd tools/jit-cache-sync && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "$stage/jit-cache-sync" .)
+            cp LICENSE NOTICE "$stage/"
+            tar -czf "dist/jit-cache-sync-${TAG}-linux-${goarch}.tar.gz" -C "$stage" .
+          done
+
+          # 3. Connected-Side Cartridge Exporter & Verification Toolkit
+          stage="/tmp/stage-toolkit"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp tessera/exporter/export_tgraph.py tools/audit/test_tessera_suite.py \
+             tools/audit/bench_openai.py tools/audit/audit_image.py LICENSE NOTICE "$stage/"
+          tar -czf "dist/tessera-toolkit-${TAG}.tar.gz" -C "$stage" .
+
+          # 4. Validated SPIR-V 1.3 Shader Bundle (audit artifact)
+          tar -czf "dist/tessera-spirv-shaders-${TAG}.tar.gz" -C /tmp/release-spv .
+
+          # 5. Packaged Universal Helm Chart
+          helm package charts/universal-llm-serving \
+            --version "$VER" \
+            --app-version "$VER" \
+            --destination dist
+
+          ls -lh dist/
+
+      - name: Generate SPDX SBOM for repository & release
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/sbom-spdx.json
+
+      - name: Compute SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz *.tgz sbom-spdx.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance (SLSA) for release archives
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.tgz
+
+      - name: Upload release dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+  publish-containers-and-chart:
+    name: Build, Sign & Push Multi-Arch Containers & OCI Helm Chart
+    runs-on: ubuntu-latest
+    needs: [resolve-tag, build-binaries-and-bundles]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tessera-slim
+            image: tessera-zero-sdk
+            context: tessera/runtime
+            dockerfile: tessera/runtime/Dockerfile
+            platforms: linux/amd64,linux/arm64
+            tag_suffix: ""
+            floating_tag: latest
+          - name: tessera-universal
+            image: tessera-zero-sdk
+            context: tessera/runtime
+            dockerfile: tessera/runtime/Dockerfile.universal
+            platforms: linux/amd64,linux/arm64
+            tag_suffix: "-universal"
+            floating_tag: universal
+          - name: jit-cache-sync
+            image: jit-cache-sync
+            context: tools/jit-cache-sync
+            dockerfile: tools/jit-cache-sync/Dockerfile
+            platforms: linux/amd64,linux/arm64
+            tag_suffix: ""
+            floating_tag: latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (for multi-arch arm64 builds)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign (Sigstore keyless signing)
+        uses: sigstore/cosign-installer@v3
+
+      - name: Build and push multi-arch OCI image (with SBOM + SLSA Provenance)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platforms }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:${{ needs.resolve-tag.outputs.tag }}${{ matrix.tag_suffix }}
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:${{ matrix.floating_tag }}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
+            org.opencontainers.image.source=https://github.com/jfelixfalcon/TESSERA
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=release-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.name }}
+
+      - name: Sign published image digest with Sigstore Cosign (keyless OIDC)
+        env:
+          IMAGE_REF: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE_REF"
+
+  publish-helm-oci:
+    name: Push Universal Helm Chart to GHCR OCI
+    runs-on: ubuntu-latest
+    needs: [resolve-tag, build-binaries-and-bundles]
+    steps:
+      - name: Download packaged chart
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Login & push Helm OCI chart to GHCR
+        env:
+          VER: ${{ needs.resolve-tag.outputs.version }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "dist/universal-llm-serving-${VER}.tgz" "oci://${IMAGE_PREFIX}/charts"
+
+  create-github-release:
+    name: Create Signed GitHub Release
+    runs-on: ubuntu-latest
+    needs: [resolve-tag, build-binaries-and-bundles, publish-containers-and-chart, publish-helm-oci]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          name: "TESSERA ${{ needs.resolve-tag.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tgz
+            dist/sbom-spdx.json
+            dist/SHA256SUMS.txt
+          body: |
+            ## TESSERA ${{ needs.resolve-tag.outputs.tag }} — Production Air-Gapped Multi-Vendor Zero-SDK LLM Serving
+
+            ### Container Images (Multi-Arch `linux/amd64` + `linux/arm64` DGX Spark, Cosign-Signed + SPDX SBOM)
+
+            | Artifact | Image Reference |
+            | :--- | :--- |
+            | **TESSERA Universal** *(NVIDIA PTX + AMD RADV + Intel ANV)* | `ghcr.io/jfelixfalcon/tessera/tessera-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal` |
+            | **TESSERA Slim** *(`FROM scratch`, ~7.4 MB)* | `ghcr.io/jfelixfalcon/tessera/tessera-zero-sdk:${{ needs.resolve-tag.outputs.tag }}` |
+            | **Zero-RWX OCI JIT Cache Sync** *(`FROM scratch`)* | `ghcr.io/jfelixfalcon/tessera/jit-cache-sync:${{ needs.resolve-tag.outputs.tag }}` |
+            | **Universal Kubernetes Helm Chart (OCI)** | `oci://ghcr.io/jfelixfalcon/tessera/charts/universal-llm-serving:${{ needs.resolve-tag.outputs.version }}` |
+
+            ### Verify Checksums & Signatures
+
+            ```bash
+            # Verify downloaded tarballs & Helm chart
+            sha256sum -c SHA256SUMS.txt
+
+            # Verify keyless Sigstore Cosign signature on container image
+            cosign verify \
+              --certificate-identity-regexp "^https://github.com/jfelixfalcon/TESSERA/" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              ghcr.io/jfelixfalcon/tessera/tessera-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal
+            ```
+
+            See [CHANGELOG.md](https://github.com/jfelixfalcon/TESSERA/blob/main/CHANGELOG.md) for complete release notes and verified multi-vendor benchmark metrics.

@@ -1,0 +1,22 @@
+# NVIDIA DGX Spark (ARM64 Grace Blackwell GB10 sm_121, 128 GB unified LPDDR5x memory)
+engine:
+  profile: "vllm-jit"
+  image:
+    repository: "airgap-registry:5000/ai/vllm-jit-nvidia"
+    tag: "v0.35.0-r1"
+  vllm:
+    attentionBackend: "TRITON_ATTN"
+    # Reserve ~18% of unified memory for ARM64 Linux kernel, kubelet, and containerd
+    gpuMemoryUtilization: "0.82"
+    maxModelLen: 16384
+    tensorParallelSize: 1
+    enablePrefixCaching: true
+
+hardware:
+  vendor: "nvidia"
+  resourceName: "nvidia.com/gpu"
+  gpuCount: 1
+  shmSize: "8Gi"
+
+nodeSelector:
+  kubernetes.io/arch: arm64

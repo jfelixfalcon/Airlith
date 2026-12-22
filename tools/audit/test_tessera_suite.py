@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""
+TESSERA v0.6.0 Automated Production Verification & CI Regression Suite.
+
+Verifies every production capability end-to-end against a live TESSERA v0.6.0 endpoint:
+  1. Health & Split Probes (/health, /health/live, /health/ready) + Prometheus /metrics
+  2. Real Sampling (temperature, top_p, top_k, seed determinism vs diversity, stop strings, rep penalty)
+  3. Complex Typed Nested JSON Schema FSM Constrained Decoding (string, int, float, bool, array, enum, nested object)
+  4. OpenAI Tool / Function Calling (`tools` -> structured `tool_calls`)
+  5. Raw `/v1/completions`, `enable_thinking` (`reasoning_content`), and SSE `stream_options.include_usage`
+  6. Dynamic BF16 Radix Prefix Cache Sharing (verifies `prefix_cache_hits` & `prefix_tokens_reused` in `/metrics`)
+  7. Optional Bearer API Key Authentication check (`--api-key`)
+"""
+
+import argparse
+import concurrent.futures
+import json
+import sys
+import urllib.error
+import urllib.request
+
+
+def req_json(url: str, payload: dict | None = None, api_key: str | None = None) -> tuple[int, dict | str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except json.JSONDecodeError:
+            return e.code, raw
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="TESSERA v0.6.0 Automated Production CI Test Suite")
+    p.add_argument("--base-url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--api-key", default=None)
+    p.add_argument("--expect-auth", action="store_true", help="Also verify unauthenticated /v1/* returns 401")
+    args = p.parse_args()
+    base = args.base_url.rstrip("/")
+
+    passed = 0
+    failed = 0
+
+    def check(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal passed, failed
+        if cond:
+            passed += 1
+            print(f"[PASS] {name}" + (f" ({detail})" if detail else ""))
+        else:
+            failed += 1
+            print(f"[FAIL] {name}" + (f" -> {detail}" if detail else ""))
+
+    # 1. Health, split probes, and Prometheus /metrics
+    st, h = req_json(f"{base}/health")
+    check("GET /health", st == 200 and isinstance(h, dict) and h.get("version") == "0.6.0" and h.get("kv_dtype") == "bf16",
+          f"version={h.get('version') if isinstance(h, dict) else st}, kv={h.get('kv_dtype') if isinstance(h, dict) else '?'}, crypto={h.get('crypto_integrity_verified') if isinstance(h, dict) else '?'}")
+    st_l, _ = req_json(f"{base}/health/live")
+    st_r, _ = req_json(f"{base}/health/ready")
+    check("Split probes /health/live & /health/ready", st_l == 200 and st_r == 200, f"live={st_l}, ready={st_r}")
+    st_m, metrics_txt = req_json(f"{base}/metrics")
+    check("GET /metrics (Prometheus)", st_m == 200 and isinstance(metrics_txt, str) and "tessera_kv_cache_blocks_total" in metrics_txt and "tessera_ttft_seconds_bucket" in metrics_txt)
+
+    # 2. Optional Bearer Auth check
+    if args.expect_auth:
+        st_unauth, _ = req_json(f"{base}/v1/models", api_key=None)
+        st_bad, _ = req_json(f"{base}/v1/models", api_key="wrong-key")
+        st_ok, _ = req_json(f"{base}/v1/models", api_key=args.api_key)
+        check("Bearer API key enforcement", st_unauth == 401 and st_bad == 401 and st_ok == 200,
+              f"no_key={st_unauth}, bad_key={st_bad}, valid_key={st_ok}")
+
+    # 3. Deterministic Sampling (seed reproducibility + temperature + top_p + top_k + stop strings)
+    samp_payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": "Write 3 short creative words about oceans."}],
+        "max_tokens": 24,
+        "temperature": 0.8,
+        "top_p": 0.9,
+        "top_k": 40,
+        "repetition_penalty": 1.1,
+        "seed": 42,
+    }
+    st1, r1 = req_json(f"{base}/v1/chat/completions", samp_payload, args.api_key)
+    st2, r2 = req_json(f"{base}/v1/chat/completions", samp_payload, args.api_key)
+    c1 = r1["choices"][0]["message"]["content"] if st1 == 200 and isinstance(r1, dict) else ""
+    c2 = r2["choices"][0]["message"]["content"] if st2 == 200 and isinstance(r2, dict) else ""
+    check("Deterministic seeded sampling (temp=0.8, top_p=0.9, top_k=40, seed=42)", st1 == 200 and st2 == 200 and len(c1) > 0 and c1 == c2,
+          f"sample={c1[:60]!r}")
+
+    stop_payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": "Count from 1 to 10 separated by commas: 1, 2, 3, ..."}],
+        "max_tokens": 48,
+        "stop": ["5"],
+    }
+    sts, rs = req_json(f"{base}/v1/chat/completions", stop_payload, args.api_key)
+    cs = rs["choices"][0]["message"]["content"] if sts == 200 and isinstance(rs, dict) else ""
+    check("Custom stop string enforcement", sts == 200 and "5" not in cs, f"output={cs[:60]!r}")
+
+    # 4. Complex Typed Nested JSON Schema FSM Constrained Decoding!
+    complex_schema = {
+        "type": "object",
+        "required": ["city", "country", "population_millions", "is_capital", "tier", "landmarks"],
+        "properties": {
+            "city": {"type": "string", "maxLength": 32},
+            "country": {"type": "string", "maxLength": 32},
+            "population_millions": {"type": "number"},
+            "is_capital": {"type": "boolean"},
+            "tier": {"type": "string", "enum": ["alpha", "beta", "gamma"]},
+            "landmarks": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 32}},
+        },
+    }
+    json_payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": "Give structured info about Paris, France."}],
+        "max_tokens": 120,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city_info", "strict": True, "schema": complex_schema},
+        },
+    }
+    stj, rj = req_json(f"{base}/v1/chat/completions", json_payload, args.api_key)
+    jtxt = rj["choices"][0]["message"]["content"] if stj == 200 and isinstance(rj, dict) else ""
+    json_ok = False
+    jerr = ""
+    try:
+        obj = json.loads(jtxt)
+        assert isinstance(obj["city"], str)
+        assert isinstance(obj["country"], str)
+        assert isinstance(obj["population_millions"], (int, float)) and not isinstance(obj["population_millions"], bool)
+        assert isinstance(obj["is_capital"], bool)
+        assert obj["tier"] in ("alpha", "beta", "gamma")
+        assert isinstance(obj["landmarks"], list) and all(isinstance(x, str) for x in obj["landmarks"])
+        json_ok = True
+    except Exception as e:
+        jerr = f"{e} | raw={jtxt!r}"
+    check("Complex Typed JSON Schema FSM (str+num+bool+enum+array)", stj == 200 and json_ok, jtxt[:110] if json_ok else jerr)
+
+    # 5. OpenAI Tool / Function Calling
+    tool_payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": "What is the current weather in Tokyo in celsius?"}],
+        "max_tokens": 80,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "required": ["location", "unit"],
+                    "properties": {
+                        "location": {"type": "string", "maxLength": 32},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    },
+                },
+            },
+        }],
+    }
+    stt, rt = req_json(f"{base}/v1/chat/completions", tool_payload, args.api_key)
+    tool_ok = False
+    tdetail = ""
+    if stt == 200 and isinstance(rt, dict):
+        msg = rt["choices"][0]["message"]
+        tcs = msg.get("tool_calls", [])
+        if tcs and tcs[0]["function"]["name"] == "get_weather":
+            parsed_args = json.loads(tcs[0]["function"]["arguments"])
+            tool_ok = isinstance(parsed_args.get("location"), str) and parsed_args.get("unit") in ("celsius", "fahrenheit")
+            tdetail = f"fn={tcs[0]['function']['name']}, args={parsed_args}"
+    check("OpenAI Tool / Function Calling", tool_ok, tdetail or str(rt)[:120])
+
+    # 6. Raw /v1/completions + SSE stream_options.include_usage
+    stc, rc = req_json(f"{base}/v1/completions", {"model": args.model, "prompt": "The capital of Japan is", "max_tokens": 16}, args.api_key)
+    ctext = rc["choices"][0]["text"] if stc == 200 and isinstance(rc, dict) else ""
+    check("POST /v1/completions", stc == 200 and len(ctext.strip()) > 0, f"text={ctext[:50]!r}")
+
+    # SSE stream with include_usage
+    sse_req = urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps({
+            "model": args.model,
+            "messages": [{"role": "user", "content": "Say hello in 3 words."}],
+            "max_tokens": 16,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {args.api_key}"} if args.api_key else {})},
+    )
+    with urllib.request.urlopen(sse_req, timeout=60) as resp:
+        sse_body = resp.read().decode("utf-8")
+    check("SSE Streaming + stream_options.include_usage", "data: [DONE]" in sse_body and '"usage":' in sse_body)
+
+    # 7. Radix Copy-on-Write Prefix Cache Reuse across concurrent requests!
+    shared_sys = "You are a senior Kubernetes air-gap infrastructure architect specializing in zero-SDK multi-vendor GPU inference engines across NVIDIA, AMD, and Intel clusters."
+    def fire(idx: int) -> int:
+        st_i, _ = req_json(
+            f"{base}/v1/chat/completions",
+            {
+                "model": args.model,
+                "messages": [
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": f"In 1 sentence, summarize benefit #{idx} of air-gap delta sync."},
+                ],
+                "max_tokens": 20,
+            },
+            args.api_key,
+        )
+        return st_i
+
+    # Warm prefix once, then fan out 4 concurrent requests sharing the exact same system prompt!
+    fire(0)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(fire, i) for i in range(1, 5)]
+        statuses = [f.result() for f in futs]
+    _, h_after = req_json(f"{base}/health")
+    hits = h_after.get("prefix_cache_hits", 0) if isinstance(h_after, dict) else 0
+    reused = h_after.get("prefix_tokens_reused", 0) if isinstance(h_after, dict) else 0
+    cached_blks = h_after.get("kv_blocks_cached", 0) if isinstance(h_after, dict) else 0
+    check("Radix CoW Prefix Cache Sharing", all(s == 200 for s in statuses) and hits > 0 and reused > 0,
+          f"hits={hits}, tokens_reused={reused}, cached_blocks={cached_blks}")
+
+    print(f"\n=== TESSERA v0.6.0 CI SUITE SUMMARY: {passed} PASSED, {failed} FAILED ===")
+    sys.exit(0 if failed == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,34 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking-change
+    - title: Security & Supply Chain
+      labels:
+        - security
+    - title: New Features & Model Support
+      labels:
+        - enhancement
+        - model-support
+    - title: Performance & Kernels
+      labels:
+        - performance
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Kubernetes & Helm Chart
+      labels:
+        - kubernetes
+        - helm
+    - title: Documentation & CI
+      labels:
+        - documentation
+        - ci
+    - title: Other Changes
+      labels:
+        - "*"

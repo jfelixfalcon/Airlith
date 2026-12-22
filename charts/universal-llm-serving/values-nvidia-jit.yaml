@@ -1,0 +1,18 @@
+# NVIDIA Datacenter / Workstation Multi-Gen JIT Preset (T4, A100, L40S, RTX 4090, H100, B200)
+engine:
+  profile: "vllm-jit"
+  image:
+    repository: "airgap-registry:5000/ai/vllm-jit-nvidia"
+    tag: "v0.35.0-r1"
+  vllm:
+    attentionBackend: "TRITON_ATTN"
+    gpuMemoryUtilization: "0.88"
+    maxModelLen: 8192
+    tensorParallelSize: 1
+    enablePrefixCaching: true
+
+hardware:
+  vendor: "nvidia"
+  resourceName: "nvidia.com/gpu"
+  gpuCount: 1
+  shmSize: "4Gi"

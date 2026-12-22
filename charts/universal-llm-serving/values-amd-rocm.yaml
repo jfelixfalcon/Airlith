@@ -1,0 +1,16 @@
+# AMD ROCm Instinct / Radeon JIT Preset (Triton AMDGCN)
+engine:
+  profile: "vllm-jit"
+  image:
+    repository: "airgap-registry:5000/ai/vllm-jit-amd"
+    tag: "v0.35.0-r1"
+  vllm:
+    attentionBackend: "TRITON_ATTN"
+    gpuMemoryUtilization: "0.88"
+    maxModelLen: 8192
+
+hardware:
+  vendor: "amd"
+  resourceName: "amd.com/gpu"
+  gpuCount: 1
+  shmSize: "4Gi"

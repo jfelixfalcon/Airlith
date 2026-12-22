@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-engine-and-spirv:
+    name: Rust Engine & SPIR-V 1.3 Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tessera/runtime
+
+      - name: Install spirv-tools (spirv-val)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends spirv-tools
+
+      - name: Check, test, and build release binary
+        working-directory: tessera/runtime
+        run: |
+          cargo check --all-targets
+          cargo test
+          cargo build --release
+          ls -lh target/release/tessera-server
+
+      - name: Validate 100% of synthesized SPIR-V 1.3 shaders
+        run: |
+          rm -rf /tmp/spv-ci && mkdir -p /tmp/spv-ci
+          ./tessera/runtime/target/release/tessera-server --dump-spv /tmp/spv-ci
+          total=$(ls /tmp/spv-ci/*.spv | wc -l)
+          echo "Synthesized $total SPIR-V shaders"
+          test "$total" -ge 42
+          ok=0
+          for f in /tmp/spv-ci/*.spv; do
+            spirv-val --target-env vulkan1.2 "$f"
+            ok=$((ok + 1))
+          done
+          echo "SPIR-V validation PASSED: $ok/$total shaders"
+
+  go-tools:
+    name: Go Air-Gap CLIs (airgap-sync & jit-cache-sync)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Vet, test, and cross-compile CLIs
+        run: |
+          for mod in tools/airgap-sync tools/jit-cache-sync; do
+            echo "=== Testing $mod ==="
+            (cd "$mod" && go vet ./... && go test -race ./...)
+          done
+          mkdir -p /tmp/go-dist
+          for arch in amd64 arm64; do
+            (cd tools/airgap-sync && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "/tmp/go-dist/airgap-sync-linux-$arch" .)
+            (cd tools/jit-cache-sync && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "/tmp/go-dist/jit-cache-sync-linux-$arch" .)
+          done
+          ls -lh /tmp/go-dist/
+
+  python-and-scripts:
+    name: Cartridge Exporter, Audit Suite & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python scripts & shell syntax
+        run: |
+          python3 -m py_compile tessera/exporter/export_tgraph.py tools/audit/*.py
+          for sh in kind/*.sh; do
+            bash -n "$sh"
+          done
+
+      - name: Exporter v2 cryptographic SHA-256 & HMAC smoke test
+        run: |
+          python3 - <<'PY'
+          import json, os, struct, subprocess, tempfile
+
+          with tempfile.TemporaryDirectory() as d:
+              cfg = {
+                  "model_type": "qwen2",
+                  "architectures": ["Qwen2ForCausalLM"],
+                  "hidden_size": 128,
+                  "intermediate_size": 256,
+                  "num_hidden_layers": 1,
+                  "num_attention_heads": 2,
+                  "num_key_value_heads": 1,
+                  "vocab_size": 256,
+                  "rms_norm_eps": 1e-6,
+                  "rope_theta": 1000000.0,
+                  "tie_word_embeddings": True,
+              }
+              json.dump(cfg, open(os.path.join(d, "config.json"), "w"))
+              # Minimal valid SafeTensors header referencing model weights
+              tensors = {
+                  "model.embed_tokens.weight": {"dtype": "BF16", "shape": [256, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [128], "data_offsets": [0, 0]},
+                  "model.layers.0.self_attn.q_proj.weight": {"dtype": "BF16", "shape": [128, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.self_attn.k_proj.weight": {"dtype": "BF16", "shape": [64, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.self_attn.v_proj.weight": {"dtype": "BF16", "shape": [64, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.self_attn.o_proj.weight": {"dtype": "BF16", "shape": [128, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.post_attention_layernorm.weight": {"dtype": "BF16", "shape": [128], "data_offsets": [0, 0]},
+                  "model.layers.0.mlp.gate_proj.weight": {"dtype": "BF16", "shape": [256, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.mlp.up_proj.weight": {"dtype": "BF16", "shape": [256, 128], "data_offsets": [0, 0]},
+                  "model.layers.0.mlp.down_proj.weight": {"dtype": "BF16", "shape": [128, 256], "data_offsets": [0, 0]},
+                  "model.norm.weight": {"dtype": "BF16", "shape": [128], "data_offsets": [0, 0]},
+              }
+              hdr = json.dumps(tensors).encode("utf-8")
+              with open(os.path.join(d, "model.safetensors"), "wb") as f:
+                  f.write(struct.pack("<Q", len(hdr)))
+                  f.write(hdr)
+
+              subprocess.run(
+                  ["python3", "tessera/exporter/export_tgraph.py", "--model-dir", d, "--signing-key", "ci-test-secret"],
+                  check=True,
+              )
+              cart = json.load(open(os.path.join(d, "architecture.tgraph")))
+              assert cart["schema"] == "tessera.tgraph.v2"
+              assert len(cart["ops_sha256"]) == 64
+              assert len(cart["signature_hmac_sha256"]) == 64
+              print(f"Exporter smoke PASS: {len(cart['ops'])} ops, sha256={cart['ops_sha256'][:16]}")
+          PY
+
+  helm-chart:
+    name: Universal Helm Chart Lint & Render
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint and render all 9 presets (Option 1 + Option 2 + Hardened Prod)
+        run: |
+          helm lint --strict charts/universal-llm-serving
+          make lint-chart
+
+  container-smoke:
+    name: Container Builds & Image Size Gate
+    runs-on: ubuntu-latest
+    needs: [rust-engine-and-spirv, go-tools]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build TESSERA slim image & enforce < 12 MB unpacked gate
+        uses: docker/build-push-action@v6
+        with:
+          context: tessera/runtime
+          file: tessera/runtime/Dockerfile
+          load: true
+          tags: tessera-zero-sdk:ci-slim
+          cache-from: type=gha,scope=tessera-slim
+          cache-to: type=gha,mode=max,scope=tessera-slim
+
+      - name: Verify slim container size budget
+        run: |
+          bytes=$(docker image inspect tessera-zero-sdk:ci-slim --format '{{.Size}}')
+          mb=$(python3 -c "print(f'{$bytes / 1e6:.2f}')")
+          echo "TESSERA slim image size: ${mb} MB ($bytes bytes)"
+          test "$bytes" -lt 12000000
+
+      - name: Build TESSERA universal image
+        uses: docker/build-push-action@v6
+        with:
+          context: tessera/runtime
+          file: tessera/runtime/Dockerfile.universal
+          load: true
+          tags: tessera-zero-sdk:ci-universal
+          cache-from: type=gha,scope=tessera-universal
+          cache-to: type=gha,mode=max,scope=tessera-universal
+
+      - name: Build jit-cache-sync FROM scratch image
+        uses: docker/build-push-action@v6
+        with:
+          context: tools/jit-cache-sync
+          file: tools/jit-cache-sync/Dockerfile
+          load: true
+          tags: jit-cache-sync:ci
+          cache-from: type=gha,scope=jit-cache-sync
+          cache-to: type=gha,mode=max,scope=jit-cache-sync
+
+      - name: Trivy container vulnerability scan (slim image)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: tessera-zero-sdk:ci-slim
+          format: table
+          exit-code: "0"
+          severity: CRITICAL,HIGH

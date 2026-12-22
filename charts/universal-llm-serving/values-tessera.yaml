@@ -1,0 +1,43 @@
+# Option 2 (Production-Hardened — TESSERA v0.6.0 Multi-Vendor Zero-SDK Micro-Engine)
+# - Zero Python, Zero PyTorch, Zero CUDA SDK, Zero ROCm SDK, Zero oneAPI, Zero cuBLAS/cuDNN, Zero LLVM!
+# - Executes cryptographically verified (SHA-256 / optional HMAC-SHA256) declarative .tgraph cartridges:
+#     * NVIDIA GPUs (x86_64 & ARM64 DGX Spark): dlopen(libcuda.so.1) -> pure-Rust PTX 8.0 synthesizer
+#     * AMD Radeon & Intel GPUs: dlopen(libvulkan.so.1) -> pure-Rust SPIR-V 1.3 binary synthesizer
+# - v0.6.0 Production Capabilities:
+#     * 2x-compact BF16 KV cache + dynamic global Radix Prefix Cache (CoW block sharing + LRU eviction)
+#     * Full OpenAI Sampling (temp, top_p, top_k, min_p, rep/presence penalty, seed, stop), JSON Schema FSM,
+#       OpenAI `tools` function calling, `/v1/completions`, `enable_thinking`, SSE `include_usage`
+#     * Bounded HTTP keep-alive worker pool, Bearer auth, split /health/live & /health/ready, Prometheus /metrics,
+#       graceful SIGTERM drain, zero-copy mmap host PLE, persistent `.tq4` quantized weight cache!
+# - Tag choices:
+#     * "v0.6.0-universal" (~96 MiB seed / ~700 KiB update delta): ONE universal image for NVIDIA + AMD RADV + Intel ANV
+#     * "v0.6.0"           (~2.4 MiB compressed / 7.5 MB disk, FROM scratch): ultra-slim NVIDIA/ABI-matched tag
+engine:
+  profile: "tessera"
+  image:
+    repository: "airgap-registry:5000/ai/tessera-zero-sdk"
+    tag: "v0.6.0-universal"
+  port: 8090
+  vllm:
+    maxModelLen: 2048
+
+model:
+  path: "/models/Qwen2.5-0.5B-Instruct"
+  servedName: "qwen2.5-0.5b"
+
+jitCache:
+  enabled: true
+  image:
+    repository: "airgap-registry:5000/ai/jit-cache-sync"
+    tag: "v0.1.2"
+  engineTag: "tessera-v0.6.0"
+
+hardware:
+  vendor: "nvidia"
+  resourceName: "nvidia.com/gpu"
+  gpuCount: 1
+  shmSize: "1Gi"
+
+terminationGracePeriodSeconds: 45
+metrics:
+  enabled: true

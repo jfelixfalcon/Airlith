@@ -1,0 +1,9 @@
+# Default code owner for TESSERA
+* @jfelixfalcon
+
+# Explicit ownership for critical security & release paths
+/.github/ @jfelixfalcon
+/tessera/ @jfelixfalcon
+/tools/ @jfelixfalcon
+/charts/ @jfelixfalcon
+/SECURITY.md @jfelixfalcon

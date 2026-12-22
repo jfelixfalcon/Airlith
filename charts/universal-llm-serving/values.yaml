@@ -1,0 +1,131 @@
+# Default values for universal-llm-serving
+replicaCount: 1
+
+# Engine profile: "vllm-jit" (Profile A: 100% open-source models + all vLLM features)
+#              or "edge-native" (Profile B: ~150-500 MB llama.cpp Vulkan SPIR-V / CUDA PTX-JIT)
+engine:
+  profile: "vllm-jit"
+  image:
+    repository: "airgap-registry:5000/ai/vllm-jit-nvidia"
+    tag: "v0.35.0-r1"
+    pullPolicy: IfNotPresent
+  port: 8000
+  # Additional CLI flags passed directly to vllm serve or llama-server
+  extraArgs: []
+  # vLLM-specific defaults (used when engine.profile == "vllm-jit")
+  vllm:
+    attentionBackend: "TRITON_ATTN"
+    gpuMemoryUtilization: "0.85"
+    maxModelLen: 4096
+    tensorParallelSize: 1
+    enforceEager: false
+    enablePrefixCaching: true
+    trustRemoteCode: false
+  # Edge-native llama-server defaults (used when engine.profile == "edge-native")
+  llama:
+    ctxSize: 4096
+    parallelSlots: 4
+    nGpuLayers: 99
+    threads: 0
+
+model:
+  # Local path inside container where weights live (never downloaded at runtime)
+  path: "/models/model"
+  servedName: "local-llm"
+  # Storage mode: "existingClaim" | "hostPath" | "pvcTemplate"
+  storageMode: "hostPath"
+  hostPath: "/models"
+  existingClaim: ""
+  pvcSize: "20Gi"
+  storageClassName: ""
+
+# Zero-RWX Cluster-Wide JIT Kernel Cache (backed by RWO PVC + local OCI registry)
+jitCache:
+  enabled: true
+  image:
+    repository: "airgap-registry:5000/ai/jit-cache-sync"
+    tag: "v0.1.2"
+    pullPolicy: IfNotPresent
+  registry: "http://airgap-registry:5000"
+  repo: "ai-jit-cache"
+  engineTag: "v0.35.0-r1"
+  gpuSkuOverride: ""
+  pvcSize: "5Gi"
+  storageClassName: ""
+  waitTimeoutSeconds: 300
+
+# Hardware vendor & scheduling configuration
+hardware:
+  vendor: "nvidia" # nvidia | amd | intel | vulkan | cpu
+  resourceName: "" # e.g. "nvidia.com/gpu", "amd.com/gpu", "gpu.intel.com/xe" (leave empty when using raw device passthrough in kind)
+  gpuCount: 0
+  # Optional privileged/host-driver mount for kind labs or bare-metal without CDI device plugin
+  hostGpuPassthrough:
+    enabled: false
+    nvidiaDevices: true
+    driDevices: false
+    hostDriverLibsPath: "" # e.g. /host-nvidia-libs inside kind node
+    vulkanIcdPath: ""      # e.g. /host-vulkan-icd inside kind node
+  shmSize: "2Gi"
+
+service:
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits: {}
+
+probes:
+  startupFailureThreshold: 120
+  startupPeriodSeconds: 5
+  readinessPeriodSeconds: 10
+  livenessPeriodSeconds: 20
+
+# Graceful drain window for in-flight inference streams on pod termination (SIGTERM)
+terminationGracePeriodSeconds: 45
+
+# Prometheus metrics scrape annotations and optional Prometheus Operator ServiceMonitor
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false
+    interval: "15s"
+    labels: {}
+
+# Optional Kubernetes PodDisruptionBudget for HA multi-replica deployments
+pdb:
+  enabled: false
+  minAvailable: 1
+
+# Optional HorizontalPodAutoscaler
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 80
+
+# Optional Bearer API Key authentication (mounted from Kubernetes Secret into TESSERA_API_KEY)
+auth:
+  apiKeySecretName: ""
+  apiKeySecretKey: "api-key"
+
+# Optional cryptographic cartridge signing key & hardened container securityContext
+security:
+  signingKeySecretName: ""
+  signingKeySecretKey: "signing-key"
+  # Set true in production clusters using Kubernetes GPU device plugins (without hostGpuPassthrough)
+  # to enforce readOnlyRootFilesystem, allowPrivilegeEscalation=false, and drop ALL capabilities.
+  hardenedContext: false
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Strict air-gap NetworkPolicy (optional; requires CNI supporting NetworkPolicy)
+networkPolicy:
+  enabled: false
+  allowRegistryCIDR: "10.0.0.0/8"
+  allowRegistryPort: 5000

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new capability, kernel optimization, or Kubernetes integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      placeholder: What air-gap, multi-vendor, or production serving problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      placeholder: Describe the desired behavior, CLI/API flags, or Helm values.
+    validations:
+      required: true

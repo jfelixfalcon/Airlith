@@ -1,0 +1,367 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "universal-llm.fullname" . }}
+  labels:
+    {{- include "universal-llm.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "universal-llm.fullname" . }}
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "universal-llm.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "universal-llm.labels" . | nindent 8 }}
+      {{- if .Values.metrics.enabled }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.engine.port | quote }}
+        prometheus.io/path: "/metrics"
+      {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 45 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.jitCache.enabled }}
+      initContainers:
+        - name: jit-cache-pull
+          image: "{{ .Values.jitCache.image.repository }}:{{ .Values.jitCache.image.tag }}"
+          imagePullPolicy: {{ .Values.jitCache.image.pullPolicy }}
+          args:
+            - "pull"
+            - "--registry={{ .Values.jitCache.registry }}"
+            - "--repo={{ .Values.jitCache.repo }}"
+            - "--engine-tag={{ .Values.jitCache.engineTag }}"
+            - "--cache-dir=/cache"
+          {{- if .Values.jitCache.gpuSkuOverride }}
+          env:
+            - name: JIT_GPU_SKU
+              value: {{ .Values.jitCache.gpuSkuOverride | quote }}
+          {{- end }}
+          {{- if .Values.hardware.hostGpuPassthrough.enabled }}
+          securityContext:
+            privileged: true
+          {{- end }}
+          volumeMounts:
+            - name: jit-cache
+              mountPath: /cache
+            {{- if and .Values.hardware.hostGpuPassthrough.enabled .Values.hardware.hostGpuPassthrough.nvidiaDevices }}
+            - name: host-dev-nvidia0
+              mountPath: /dev/nvidia0
+            {{- end }}
+      {{- end }}
+      containers:
+        - name: llm-server
+          image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
+          imagePullPolicy: {{ .Values.engine.image.pullPolicy }}
+          {{- if eq .Values.engine.profile "vllm-jit" }}
+          args:
+            - {{ .Values.model.path | quote }}
+            - "--served-model-name"
+            - {{ .Values.model.servedName | quote }}
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - {{ .Values.engine.port | quote }}
+            {{- if .Values.engine.vllm.attentionBackend }}
+            - "--attention-config.backend"
+            - {{ .Values.engine.vllm.attentionBackend | quote }}
+            {{- end }}
+            - "--gpu-memory-utilization"
+            - {{ .Values.engine.vllm.gpuMemoryUtilization | quote }}
+            - "--max-model-len"
+            - {{ .Values.engine.vllm.maxModelLen | quote }}
+            - "--tensor-parallel-size"
+            - {{ .Values.engine.vllm.tensorParallelSize | quote }}
+            {{- if .Values.engine.vllm.enforceEager }}
+            - "--enforce-eager"
+            {{- end }}
+            {{- if .Values.engine.vllm.enablePrefixCaching }}
+            - "--enable-prefix-caching"
+            {{- end }}
+            {{- if .Values.engine.vllm.trustRemoteCode }}
+            - "--trust-remote-code"
+            {{- end }}
+            {{- range .Values.engine.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- else if eq .Values.engine.profile "tessera" }}
+          args:
+            - "--model"
+            - {{ .Values.model.path | quote }}
+            - "--served-model-name"
+            - {{ .Values.model.servedName | quote }}
+            - "--cache-dir"
+            - "/cache"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - {{ .Values.engine.port | quote }}
+            - "--max-model-len"
+            - {{ .Values.engine.vllm.maxModelLen | quote }}
+            {{- range .Values.engine.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- else }}
+          args:
+            - "-m"
+            - {{ .Values.model.path | quote }}
+            - "--alias"
+            - {{ .Values.model.servedName | quote }}
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - {{ .Values.engine.port | quote }}
+            - "--ctx-size"
+            - {{ .Values.engine.llama.ctxSize | quote }}
+            - "--parallel"
+            - {{ .Values.engine.llama.parallelSlots | quote }}
+            - "--n-gpu-layers"
+            - {{ .Values.engine.llama.nGpuLayers | quote }}
+            {{- if gt (int .Values.engine.llama.threads) 0 }}
+            - "--threads"
+            - {{ .Values.engine.llama.threads | quote }}
+            {{- end }}
+            {{- range .Values.engine.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "universal-llm.fullname" . }}-offline-env
+          {{- if or (and .Values.hardware.hostGpuPassthrough.enabled (or .Values.hardware.hostGpuPassthrough.hostDriverLibsPath .Values.hardware.hostGpuPassthrough.vulkanIcdPath)) .Values.auth.apiKeySecretName .Values.security.signingKeySecretName }}
+          env:
+            {{- if and .Values.hardware.hostGpuPassthrough.enabled .Values.hardware.hostGpuPassthrough.hostDriverLibsPath }}
+            - name: LD_LIBRARY_PATH
+              value: "/host-nvidia-libs:/app/lib:/lib/x86_64-linux-gnu:/lib/aarch64-linux-gnu"
+            {{- end }}
+            {{- if and .Values.hardware.hostGpuPassthrough.enabled .Values.hardware.hostGpuPassthrough.vulkanIcdPath }}
+            - name: VK_ICD_FILENAMES
+              value: "/host-vulkan-icd/nvidia_icd.json:/host-vulkan-icd/intel_icd.json"
+            {{- end }}
+            {{- if .Values.auth.apiKeySecretName }}
+            - name: TESSERA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.apiKeySecretName | quote }}
+                  key: {{ .Values.auth.apiKeySecretKey | default "api-key" | quote }}
+            {{- end }}
+            {{- if .Values.security.signingKeySecretName }}
+            - name: TESSERA_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.signingKeySecretName | quote }}
+                  key: {{ .Values.security.signingKeySecretKey | default "signing-key" | quote }}
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.engine.port }}
+              protocol: TCP
+          {{- $readyPath := "/health" }}
+          {{- $livePath := "/health" }}
+          {{- if eq .Values.engine.profile "tessera" }}
+          {{- $readyPath = "/health/ready" }}
+          {{- $livePath = "/health/live" }}
+          {{- end }}
+          startupProbe:
+            httpGet:
+              path: {{ $readyPath }}
+              port: http
+            failureThreshold: {{ .Values.probes.startupFailureThreshold }}
+            periodSeconds: {{ .Values.probes.startupPeriodSeconds }}
+          readinessProbe:
+            httpGet:
+              path: {{ $readyPath }}
+              port: http
+            periodSeconds: {{ .Values.probes.readinessPeriodSeconds }}
+          livenessProbe:
+            httpGet:
+              path: {{ $livePath }}
+              port: http
+            periodSeconds: {{ .Values.probes.livenessPeriodSeconds }}
+          {{- if .Values.hardware.hostGpuPassthrough.enabled }}
+          securityContext:
+            privileged: true
+          {{- else if .Values.security.hardenedContext }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- end }}
+          resources:
+            requests:
+              {{- toYaml .Values.resources.requests | nindent 14 }}
+              {{- if and .Values.hardware.resourceName (gt (int .Values.hardware.gpuCount) 0) }}
+              {{ .Values.hardware.resourceName }}: {{ .Values.hardware.gpuCount }}
+              {{- end }}
+            limits:
+              {{- if .Values.resources.limits }}
+              {{- toYaml .Values.resources.limits | nindent 14 }}
+              {{- end }}
+              {{- if and .Values.hardware.resourceName (gt (int .Values.hardware.gpuCount) 0) }}
+              {{ .Values.hardware.resourceName }}: {{ .Values.hardware.gpuCount }}
+              {{- end }}
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: jit-cache
+              mountPath: /cache
+            - name: dshm
+              mountPath: /dev/shm
+            {{- if and (not .Values.hardware.hostGpuPassthrough.enabled) .Values.security.hardenedContext }}
+            - name: tmp
+              mountPath: /tmp
+            {{- end }}
+            {{- if .Values.hardware.hostGpuPassthrough.enabled }}
+            {{- if .Values.hardware.hostGpuPassthrough.nvidiaDevices }}
+            - name: host-dev-nvidia0
+              mountPath: /dev/nvidia0
+            - name: host-dev-nvidiactl
+              mountPath: /dev/nvidiactl
+            - name: host-dev-nvidia-uvm
+              mountPath: /dev/nvidia-uvm
+            {{- end }}
+            {{- if .Values.hardware.hostGpuPassthrough.driDevices }}
+            - name: host-dev-dri
+              mountPath: /dev/dri
+            {{- end }}
+            {{- if .Values.hardware.hostGpuPassthrough.hostDriverLibsPath }}
+            - name: host-nvidia-libs
+              mountPath: /host-nvidia-libs
+              readOnly: true
+            {{- end }}
+            {{- if .Values.hardware.hostGpuPassthrough.vulkanIcdPath }}
+            - name: host-vulkan-icd
+              mountPath: /host-vulkan-icd
+              readOnly: true
+            {{- end }}
+            {{- end }}
+        {{- if .Values.jitCache.enabled }}
+        - name: jit-cache-push
+          image: "{{ .Values.jitCache.image.repository }}:{{ .Values.jitCache.image.tag }}"
+          imagePullPolicy: {{ .Values.jitCache.image.pullPolicy }}
+          args:
+            - "push"
+            - "--registry={{ .Values.jitCache.registry }}"
+            - "--repo={{ .Values.jitCache.repo }}"
+            - "--engine-tag={{ .Values.jitCache.engineTag }}"
+            - "--cache-dir=/cache"
+            - "--health-url=http://127.0.0.1:{{ .Values.engine.port }}/health"
+            - "--wait-timeout={{ .Values.jitCache.waitTimeoutSeconds }}"
+            - "--keep-alive"
+          {{- if .Values.jitCache.gpuSkuOverride }}
+          env:
+            - name: JIT_GPU_SKU
+              value: {{ .Values.jitCache.gpuSkuOverride | quote }}
+          {{- end }}
+          {{- if .Values.hardware.hostGpuPassthrough.enabled }}
+          securityContext:
+            privileged: true
+          {{- end }}
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "16Mi"
+            limits:
+              cpu: "200m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: jit-cache
+              mountPath: /cache
+            {{- if and .Values.hardware.hostGpuPassthrough.enabled .Values.hardware.hostGpuPassthrough.nvidiaDevices }}
+            - name: host-dev-nvidia0
+              mountPath: /dev/nvidia0
+            {{- end }}
+        {{- end }}
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.hardware.shmSize }}
+        {{- if and (not .Values.hardware.hostGpuPassthrough.enabled) .Values.security.hardenedContext }}
+        - name: tmp
+          emptyDir: {}
+        {{- end }}
+        {{- if eq .Values.model.storageMode "hostPath" }}
+        - name: models
+          hostPath:
+            path: {{ .Values.model.hostPath }}
+            type: DirectoryOrCreate
+        {{- else if eq .Values.model.storageMode "existingClaim" }}
+        - name: models
+          persistentVolumeClaim:
+            claimName: {{ .Values.model.existingClaim }}
+        {{- end }}
+        {{- if not .Values.jitCache.enabled }}
+        - name: jit-cache
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.hardware.hostGpuPassthrough.enabled }}
+        {{- if .Values.hardware.hostGpuPassthrough.nvidiaDevices }}
+        - name: host-dev-nvidia0
+          hostPath:
+            path: /dev/nvidia0
+        - name: host-dev-nvidiactl
+          hostPath:
+            path: /dev/nvidiactl
+        - name: host-dev-nvidia-uvm
+          hostPath:
+            path: /dev/nvidia-uvm
+        {{- end }}
+        {{- if .Values.hardware.hostGpuPassthrough.driDevices }}
+        - name: host-dev-dri
+          hostPath:
+            path: /dev/dri
+        {{- end }}
+        {{- if .Values.hardware.hostGpuPassthrough.hostDriverLibsPath }}
+        - name: host-nvidia-libs
+          hostPath:
+            path: {{ .Values.hardware.hostGpuPassthrough.hostDriverLibsPath }}
+        {{- end }}
+        {{- if .Values.hardware.hostGpuPassthrough.vulkanIcdPath }}
+        - name: host-vulkan-icd
+          hostPath:
+            path: {{ .Values.hardware.hostGpuPassthrough.vulkanIcdPath }}
+        {{- end }}
+        {{- end }}
+  volumeClaimTemplates:
+    {{- if .Values.jitCache.enabled }}
+    - metadata:
+        name: jit-cache
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.jitCache.storageClassName }}
+        storageClassName: {{ .Values.jitCache.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.jitCache.pvcSize }}
+    {{- end }}
+    {{- if eq .Values.model.storageMode "pvcTemplate" }}
+    - metadata:
+        name: models
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.model.storageClassName }}
+        storageClassName: {{ .Values.model.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.model.pvcSize }}
+    {{- end }}

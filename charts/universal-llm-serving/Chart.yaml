@@ -1,0 +1,28 @@
+apiVersion: v2
+name: universal-llm-serving
+description: Universal, multi-vendor, air-gapped LLM serving chart supporting TESSERA (Zero-SDK PTX 8.0 + SPIR-V 1.3), modular JIT-first vLLM, and edge-native llama.cpp on any Kubernetes 1.24+ cluster (RWO PVCs only, zero RWX)
+type: application
+version: 0.6.0
+appVersion: "0.6.0"
+home: https://github.com/jfelixfalcon/TESSERA
+sources:
+  - https://github.com/jfelixfalcon/TESSERA
+maintainers:
+  - name: Juan Felix Falcon
+    email: jfelixfalcon@gmail.com
+    url: https://github.com/jfelixfalcon
+keywords:
+  - llm
+  - tessera
+  - vllm
+  - airgap
+  - kubernetes
+  - multi-vendor
+  - nvidia
+  - amd
+  - intel
+  - vulkan
+  - gemma4
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: ai-machine-learning
