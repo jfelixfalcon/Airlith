@@ -6,7 +6,7 @@
 # - Natively cross-compiles pure-Rust binary on $BUILDPLATFORM (15s for arm64!)
 #   and bundles ONLY the ~1.5-1.8 MB TESSERA binary + Mesa Vulkan ICDs (RADV/ANV)
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM rust:1.88-slim AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100-slim AS builder
 
 ARG TARGETARCH
 WORKDIR /src
