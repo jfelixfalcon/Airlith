@@ -68,6 +68,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.24"
+          cache: false
 
       - name: Vet, test, and cross-compile CLIs
         run: |

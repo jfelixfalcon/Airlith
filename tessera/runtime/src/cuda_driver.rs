@@ -222,7 +222,7 @@ impl CudaDriver {
             let mut dev: CUdevice = 0;
             check(cuDeviceGet(&mut dev, device_ordinal), "cuDeviceGet")?;
 
-            let mut name_buf = [0i8; 256];
+            let mut name_buf = [0 as c_char; 256];
             check(
                 cuDeviceGetName(name_buf.as_mut_ptr(), name_buf.len() as c_int, dev),
                 "cuDeviceGetName",

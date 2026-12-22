@@ -37,8 +37,8 @@ fn parse_quant(s: &str) -> QuantMode {
 
 fn main() {
     unsafe {
-        libc::signal(libc::SIGTERM, handle_posix_signal as usize);
-        libc::signal(libc::SIGINT, handle_posix_signal as usize);
+        libc::signal(libc::SIGTERM, handle_posix_signal as *const () as usize);
+        libc::signal(libc::SIGINT, handle_posix_signal as *const () as usize);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
