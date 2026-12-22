@@ -70,7 +70,7 @@ jobs:
       - name: Install ARM64 cross-linker & spirv-tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu spirv-tools
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross spirv-tools
 
       - name: Set up Go
         uses: actions/setup-go@v7
