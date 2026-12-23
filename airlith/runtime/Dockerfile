@@ -6,7 +6,7 @@
 #   zero QEMU Rust compilation!) and copies ONLY the ~1.5-1.8 MB binary +
 #   minimal target-arch glibc dynamic loader (~7.4 MB total) into FROM scratch!
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM rust:1.88-slim AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100-slim AS builder
 
 ARG TARGETARCH
 WORKDIR /src
