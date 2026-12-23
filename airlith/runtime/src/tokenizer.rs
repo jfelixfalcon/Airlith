@@ -526,8 +526,9 @@ impl BpeTokenizer {
             }
             "llama3" => {
                 for (role, content) in messages {
+                    let r = if role == "developer" { "system" } else { role.as_str() };
                     prompt.push_str("<|start_header_id|>");
-                    prompt.push_str(role);
+                    prompt.push_str(r);
                     prompt.push_str("<|end_header_id|>\n\n");
                     prompt.push_str(content.trim());
                     prompt.push_str("<|eot_id|>");
@@ -536,8 +537,9 @@ impl BpeTokenizer {
             }
             "phi3" => {
                 for (role, content) in messages {
+                    let r = if role == "developer" { "system" } else { role.as_str() };
                     prompt.push_str("<|");
-                    prompt.push_str(role);
+                    prompt.push_str(r);
                     prompt.push_str("|>\n");
                     prompt.push_str(content.trim());
                     prompt.push_str("<|end|>\n");
@@ -562,8 +564,9 @@ impl BpeTokenizer {
             _ => {
                 // Default "chatml" (Qwen2 / Qwen2.5 / Qwen3 / SmolLM / Yi)
                 for (role, content) in messages {
+                    let r = if role == "developer" { "system" } else { role.as_str() };
                     prompt.push_str("<|im_start|>");
-                    prompt.push_str(role);
+                    prompt.push_str(r);
                     prompt.push('\n');
                     prompt.push_str(content);
                     prompt.push_str("<|im_end|>\n");

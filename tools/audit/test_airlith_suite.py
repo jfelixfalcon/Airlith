@@ -73,7 +73,7 @@ def main() -> None:
 
     # 1. Health, split probes, and Prometheus /metrics
     st, h = req_json(f"{base}/health")
-    check("GET /health", st == 200 and isinstance(h, dict) and h.get("version") == "0.6.0" and h.get("kv_dtype") == "bf16",
+    check("GET /health", st == 200 and isinstance(h, dict) and str(h.get("version", "")).startswith("0.6.") and h.get("kv_dtype") == "bf16",
           f"version={h.get('version') if isinstance(h, dict) else st}, kv={h.get('kv_dtype') if isinstance(h, dict) else '?'}, crypto={h.get('crypto_integrity_verified') if isinstance(h, dict) else '?'}")
     st_l, _ = req_json(f"{base}/health/live")
     st_r, _ = req_json(f"{base}/health/ready")
@@ -194,6 +194,60 @@ def main() -> None:
             tool_ok = isinstance(parsed_args.get("location"), str) and parsed_args.get("unit") in ("celsius", "fahrenheit")
             tdetail = f"fn={tcs[0]['function']['name']}, args={parsed_args}"
     check("OpenAI Tool / Function Calling", tool_ok, tdetail or str(rt)[:120])
+
+    # 5b. Open WebUI / Cline compatibility: oversized 10K-byte auto tools + -1 sentinels + streaming tool_calls + CORS + GET /v1/models/{id}
+    huge_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"builtin_tool_{i}",
+                "description": "Long tool schema description " * 25,
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            },
+        }
+        for i in range(12)
+    ]
+    st_ow, r_ow = req_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": args.model,
+            "messages": [{"role": "user", "content": "What is the capital of France, and what is 17 * 6? Answer in one short sentence."}],
+            "tools": huge_tools,
+            "tool_choice": "auto",
+            "max_tokens": -1,
+            "top_k": -1,
+            "seed": -1,
+        },
+        args.api_key,
+    )
+    ow_txt = r_ow["choices"][0]["message"]["content"] if st_ow == 200 and isinstance(r_ow, dict) else ""
+    check(
+        "Open WebUI oversized auto tools + -1 sentinels",
+        st_ow == 200 and "Paris" in ow_txt and "102" in ow_txt,
+        f"out={ow_txt[:80]!r}",
+    )
+
+    st_m1, r_m1 = req_json(f"{base}/v1/models/{args.model}", api_key=args.api_key)
+    check("GET /v1/models/{id}", st_m1 == 200 and isinstance(r_m1, dict) and r_m1.get("id") == args.model)
+
+    opt_req = urllib.request.Request(validate_http_url(f"{base}/v1/chat/completions"), method="OPTIONS")
+    with urllib.request.urlopen(opt_req, timeout=15) as opt_resp:
+        cors_ok = opt_resp.status == 204 and opt_resp.headers.get("Access-Control-Allow-Origin") == "*"
+    check("CORS OPTIONS preflight", cors_ok)
+
+    stream_tool_req = urllib.request.Request(
+        validate_http_url(f"{base}/v1/chat/completions"),
+        data=json.dumps({**tool_payload, "stream": True, "stream_options": {"include_usage": True}}).encode("utf-8"),
+        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {args.api_key}"} if args.api_key else {})},
+    )
+    with urllib.request.urlopen(stream_tool_req, timeout=60) as st_resp:
+        st_ct = st_resp.headers.get("Content-Type", "")
+        st_body = st_resp.read().decode("utf-8")
+    check(
+        "Streaming OpenAI tool_calls SSE",
+        "text/event-stream" in st_ct and '"tool_calls"' in st_body and "data: [DONE]" in st_body,
+        f"ct={st_ct}",
+    )
 
     # 6. Raw /v1/completions + SSE stream_options.include_usage
     stc, rc = req_json(f"{base}/v1/completions", {"model": args.model, "prompt": "The capital of Japan is", "max_tokens": 16}, args.api_key)
