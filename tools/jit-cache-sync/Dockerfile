@@ -13,4 +13,5 @@ LABEL org.opencontainers.image.title="jit-cache-sync" \
       org.opencontainers.image.source="https://github.com/jfelixfalcon/Airlith" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=builder /out/jit-cache-sync /jit-cache-sync
+USER 65532:65532
 ENTRYPOINT ["/jit-cache-sync"]

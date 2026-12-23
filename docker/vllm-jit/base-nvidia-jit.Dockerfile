@@ -53,7 +53,8 @@ RUN python3 -c 'import glob, os; dirs=sorted(set(os.path.dirname(p) for p in glo
     && ldconfig
 
 # Default dynamic JIT cache paths (mounted to RWO PVC + synced via local OCI registry)
-ENV VLLM_USE_FLASHINFER_SAMPLER=0 \
+ENV HOME=/cache \
+    VLLM_USE_FLASHINFER_SAMPLER=0 \
     VLLM_CACHE_ROOT=/cache/vllm \
     TRITON_CACHE_DIR=/cache/triton \
     CUDA_CACHE_PATH=/cache/nv \
@@ -63,3 +64,10 @@ ENV VLLM_USE_FLASHINFER_SAMPLER=0 \
     TRANSFORMERS_OFFLINE=1 \
     VLLM_NO_USAGE_STATS=1 \
     DO_NOT_TRACK=1
+
+RUN groupadd -r -g 65532 airlith \
+    && useradd -r -u 65532 -g 65532 -d /cache -s /usr/sbin/nologin airlith \
+    && mkdir -p /models /cache/vllm /cache/triton /cache/nv /cache/inductor \
+    && chmod -R 0777 /cache
+
+USER 65532:65532

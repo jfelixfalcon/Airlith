@@ -32,8 +32,8 @@ model:
   # Local path inside container where weights live (never downloaded at runtime)
   path: "/models/model"
   servedName: "local-llm"
-  # Storage mode: "existingClaim" | "hostPath" | "pvcTemplate"
-  storageMode: "hostPath"
+  # Storage mode: "pvcTemplate" (production RWO PVC default) | "existingClaim" | "hostPath" (local kind lab)
+  storageMode: "pvcTemplate"
   hostPath: "/models"
   existingClaim: ""
   pvcSize: "20Gi"
@@ -116,9 +116,13 @@ auth:
 security:
   signingKeySecretName: ""
   signingKeySecretKey: "signing-key"
-  # Set true in production clusters using Kubernetes GPU device plugins (without hostGpuPassthrough)
-  # to enforce readOnlyRootFilesystem, allowPrivilegeEscalation=false, and drop ALL capabilities.
-  hardenedContext: false
+  # Enforces Pod Security Standard "restricted" defaults (non-root 65532:65532, readOnlyRootFilesystem,
+  # allowPrivilegeEscalation=false, drop ALL capabilities, RuntimeDefault seccomp) whenever
+  # hardware.hostGpuPassthrough.enabled is false.
+  hardenedContext: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
 
 nodeSelector: {}
 tolerations: []

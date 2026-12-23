@@ -17,10 +17,19 @@ import concurrent.futures
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
+def validate_http_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid HTTP(S) URL: {raw_url!r}")
+    return raw_url
+
+
 def req_json(url: str, payload: dict | None = None, api_key: str | None = None) -> tuple[int, dict | str]:
+    url = validate_http_url(url)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -48,7 +57,7 @@ def main() -> None:
     p.add_argument("--api-key", default=None)
     p.add_argument("--expect-auth", action="store_true", help="Also verify unauthenticated /v1/* returns 401")
     args = p.parse_args()
-    base = args.base_url.rstrip("/")
+    base = validate_http_url(args.base_url).rstrip("/")
 
     passed = 0
     failed = 0
@@ -136,12 +145,18 @@ def main() -> None:
     jerr = ""
     try:
         obj = json.loads(jtxt)
-        assert isinstance(obj["city"], str)
-        assert isinstance(obj["country"], str)
-        assert isinstance(obj["population_millions"], (int, float)) and not isinstance(obj["population_millions"], bool)
-        assert isinstance(obj["is_capital"], bool)
-        assert obj["tier"] in ("alpha", "beta", "gamma")
-        assert isinstance(obj["landmarks"], list) and all(isinstance(x, str) for x in obj["landmarks"])
+        if not isinstance(obj["city"], str):
+            raise ValueError("city must be str")
+        if not isinstance(obj["country"], str):
+            raise ValueError("country must be str")
+        if not isinstance(obj["population_millions"], (int, float)) or isinstance(obj["population_millions"], bool):
+            raise ValueError("population_millions must be number")
+        if not isinstance(obj["is_capital"], bool):
+            raise ValueError("is_capital must be bool")
+        if obj["tier"] not in ("alpha", "beta", "gamma"):
+            raise ValueError("tier must be alpha|beta|gamma")
+        if not (isinstance(obj["landmarks"], list) and all(isinstance(x, str) for x in obj["landmarks"])):
+            raise ValueError("landmarks must be list[str]")
         json_ok = True
     except Exception as e:
         jerr = f"{e} | raw={jtxt!r}"
@@ -186,8 +201,9 @@ def main() -> None:
     check("POST /v1/completions", stc == 200 and len(ctext.strip()) > 0, f"text={ctext[:50]!r}")
 
     # SSE stream with include_usage
+    sse_url = validate_http_url(f"{base}/v1/chat/completions")
     sse_req = urllib.request.Request(
-        f"{base}/v1/chat/completions",
+        sse_url,
         data=json.dumps({
             "model": args.model,
             "messages": [{"role": "user", "content": "Say hello in 3 words."}],

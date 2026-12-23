@@ -2,7 +2,7 @@
 //!
 //! - Bounded worker thread pool (no unbounded thread-per-connection DoS)
 //! - HTTP/1.1 Keep-Alive, socket timeouts (30s read / 180s write), 4 MiB body cap (`413`)
-//! - Constant-time Bearer API-key authentication (`--api-key` / `Airlith_API_KEY`) on `/v1/*`
+//! - Constant-time Bearer API-key authentication (`--api-key` / `AIRLITH_API_KEY`) on `/v1/*`
 //! - Full OpenAI Chat Completions (`/v1/chat/completions`), Raw Completions (`/v1/completions`),
 //!   Models (`/v1/models`), Tools/Function Calling, `reasoning_content`, `stream_options.include_usage`
 //! - Native Prometheus `/metrics` + split `/health/live` & `/health/ready` + graceful `SIGTERM` drain!

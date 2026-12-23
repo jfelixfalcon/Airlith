@@ -36,6 +36,7 @@ LABEL org.opencontainers.image.title="airlith-zero-sdk-universal" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/cache \
     LD_LIBRARY_PATH=/host-nvidia-libs:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu \
     CUDA_CACHE_PATH=/cache/nv \
     MESA_SHADER_CACHE_DIR=/cache/mesa \
@@ -51,11 +52,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
              /usr/share/vulkan/icd.d/lvp_icd.*.json \
              /usr/share/vulkan/icd.d/virtio_icd.*.json \
              /usr/share/vulkan/icd.d/nouveau_icd.*.json \
+    && groupadd -r -g 65532 airlith \
+    && useradd -r -u 65532 -g 65532 -d /cache -s /usr/sbin/nologin airlith \
     && mkdir -p /models /cache/airlith /cache/nv /cache/mesa /tmp \
     && chmod -R 0777 /cache /tmp
 
 COPY --from=builder /airlith-server /airlith-server
 
+USER 65532:65532
 EXPOSE 8090
 ENTRYPOINT ["/airlith-server"]
 CMD ["--host", "0.0.0.0", "--port", "8090"]

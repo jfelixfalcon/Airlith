@@ -7,10 +7,19 @@ import json
 import statistics
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 
+def validate_http_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid HTTP(S) URL: {raw_url!r}")
+    return raw_url
+
+
 def run_single(base_url: str, model: str, prompt: str, max_tokens: int, json_mode: bool) -> dict:
+    base_url = validate_http_url(base_url)
     payload: dict = {
         "model": model,
         "messages": [

@@ -56,6 +56,7 @@ RUN set -eu \
 FROM ubuntu:24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/cache \
     LD_LIBRARY_PATH=/app/lib \
     CUDA_CACHE_PATH=/cache/nv \
     CUDA_CACHE_MAXSIZE=2147483648
@@ -65,6 +66,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libgomp1 \
       libcurl4t64 \
     && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r -g 65532 airlith \
+    && useradd -r -u 65532 -g 65532 -d /cache -s /usr/sbin/nologin airlith \
     && mkdir -p /app/lib /models /cache/nv \
     && chmod -R 0777 /cache
 
@@ -74,6 +77,7 @@ COPY --from=builder /out/lib/ /app/lib/
 # Verify zero unexpected missing runtime shared libraries (only host libcuda.so.1 is external)
 RUN (! ldd /app/llama-server /app/lib/libggml-cuda.so | grep "not found" | grep -v "libcuda.so.1")
 
+USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/app/llama-server"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]

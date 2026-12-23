@@ -85,9 +85,27 @@ def compute_canonical_ops_sha256(
     return hashlib.sha256(payload).hexdigest()
 
 
+MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
+
+
+def safe_join(base_dir: str, rel_path: str) -> str:
+    if not rel_path or "\x00" in rel_path or os.path.isabs(rel_path):
+        raise ValueError(f"Unsafe shard path in checkpoint index: {rel_path!r}")
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(os.path.join(base_real, rel_path))
+    if target_real != base_real and not target_real.startswith(base_real + os.sep):
+        raise ValueError(f"Shard path escapes model directory: {rel_path!r}")
+    return target_real
+
+
 def read_safetensors_header(path: str) -> dict[str, dict[str, Any]]:
     with open(path, "rb") as f:
-        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Truncated safetensors header in {path}")
+        hdr_len = struct.unpack("<Q", raw_len)[0]
+        if hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(f"Safetensors header length {hdr_len} exceeds safety bound in {path}")
         hdr = json.loads(f.read(hdr_len).decode("utf-8"))
     return {k: v for k, v in hdr.items() if k != "__metadata__"}
 
@@ -101,7 +119,7 @@ def load_all_tensors(model_dir: str) -> tuple[str, dict[str, dict[str, Any]]]:
         shards = sorted(set(idx["weight_map"].values()))
         tensors: dict[str, dict[str, Any]] = {}
         for sh in shards:
-            sh_path = os.path.join(model_dir, sh)
+            sh_path = safe_join(model_dir, sh)
             if os.path.exists(sh_path):
                 tensors.update(read_safetensors_header(sh_path))
         return "model.safetensors.index.json", tensors
@@ -979,7 +997,7 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
     ops_sha = compute_canonical_ops_sha256("airlith.graph.v2", model_type, weights_file, ops)
     cartridge["graph_sha256"] = digest
     cartridge["ops_sha256"] = ops_sha
-    sign_key = signing_key or os.environ.get("Airlith_SIGNING_KEY")
+    sign_key = signing_key or os.environ.get("AIRLITH_SIGNING_KEY")
     if sign_key:
         sig = hmac.new(sign_key.encode("utf-8"), ops_sha.encode("utf-8"), hashlib.sha256).hexdigest()
         cartridge["signature_hmac_sha256"] = sig

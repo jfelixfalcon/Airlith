@@ -42,7 +42,8 @@ RUN uv pip install --python /opt/venv/bin/python \
               /opt/venv/lib/python*/site-packages/torch/share \
               /root/.cache /tmp/*
 
-ENV VLLM_ATTENTION_BACKEND=TRITON_ATTN \
+ENV HOME=/cache \
+    VLLM_ATTENTION_BACKEND=TRITON_ATTN \
     VLLM_TARGET_DEVICE=rocm \
     VLLM_CACHE_ROOT=/cache/vllm \
     TRITON_CACHE_DIR=/cache/triton \
@@ -51,3 +52,10 @@ ENV VLLM_ATTENTION_BACKEND=TRITON_ATTN \
     TRANSFORMERS_OFFLINE=1 \
     VLLM_NO_USAGE_STATS=1 \
     DO_NOT_TRACK=1
+
+RUN groupadd -r -g 65532 airlith \
+    && useradd -r -u 65532 -g 65532 -d /cache -s /usr/sbin/nologin airlith \
+    && mkdir -p /models /cache/vllm /cache/triton /cache/inductor \
+    && chmod -R 0777 /cache
+
+USER 65532:65532
