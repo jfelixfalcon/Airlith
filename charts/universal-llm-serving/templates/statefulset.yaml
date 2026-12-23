@@ -97,7 +97,7 @@ spec:
             {{- range .Values.engine.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- else if eq .Values.engine.profile "tessera" }}
+          {{- else if or (eq .Values.engine.profile "airlith") (eq .Values.engine.profile "tessera") }}
           args:
             - "--model"
             - {{ .Values.model.path | quote }}
@@ -152,14 +152,14 @@ spec:
               value: "/host-vulkan-icd/nvidia_icd.json:/host-vulkan-icd/intel_icd.json"
             {{- end }}
             {{- if .Values.auth.apiKeySecretName }}
-            - name: TESSERA_API_KEY
+            - name: AIRLITH_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.apiKeySecretName | quote }}
                   key: {{ .Values.auth.apiKeySecretKey | default "api-key" | quote }}
             {{- end }}
             {{- if .Values.security.signingKeySecretName }}
-            - name: TESSERA_SIGNING_KEY
+            - name: AIRLITH_SIGNING_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.security.signingKeySecretName | quote }}
@@ -172,7 +172,7 @@ spec:
               protocol: TCP
           {{- $readyPath := "/health" }}
           {{- $livePath := "/health" }}
-          {{- if eq .Values.engine.profile "tessera" }}
+          {{- if or (eq .Values.engine.profile "airlith") (eq .Values.engine.profile "tessera") }}
           {{- $readyPath = "/health/ready" }}
           {{- $livePath = "/health/live" }}
           {{- end }}

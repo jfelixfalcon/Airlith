@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **TESSERA** are documented in this file.
+All notable changes to **Airlith** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -20,18 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - SSE `stream_options.include_usage` chunk emission.
 - **Production HTTP Server, Security & Observability:**
   - Bounded worker thread pool (`--http-workers 64`), HTTP/1.1 Keep-Alive, `30 s`/`180 s` socket timeouts, `4 MiB` body cap (`413`), and scheduler queue backpressure (`--max-queue 256` → `503`).
-  - Constant-time Bearer API-key authentication (`--api-key` / `TESSERA_API_KEY`).
+  - Constant-time Bearer API-key authentication (`--api-key` / `AIRLITH_API_KEY`).
   - Split Kubernetes probes (`/health/live`, `/health/ready`) and graceful `SIGTERM`/`SIGINT` request draining.
   - Native Prometheus `/metrics` endpoint (`metrics.rs`) exposing request counters, token throughput, TTFT/TPOT histograms, KV pool utilization, and Radix prefix cache hit metrics.
-- **Cryptographic Cartridge Integrity (`crypto.rs`, `tgraph.rs`, `export_tgraph.py`):**
-  - Zero-dependency FIPS 180-4 SHA-256 (`ops_sha256`) tamper detection and optional RFC 2104 HMAC-SHA256 signature verification (`--signing-key` / `TESSERA_SIGNING_KEY`).
+- **Cryptographic Cartridge Integrity (`crypto.rs`, `tgraph.rs`, `export_graph.py`):**
+  - Zero-dependency FIPS 180-4 SHA-256 (`ops_sha256`) tamper detection and optional RFC 2104 HMAC-SHA256 signature verification (`--signing-key` / `AIRLITH_SIGNING_KEY`).
 - **Zero-Copy `libc::mmap` Host PLE & Persistent `.tq4` Weight Cache (`engine.rs`):**
   - Maps Gemma 4's `4.48 GiB` PLE table directly from SafeTensors (`0` VRAM, `0` heap copy).
-  - Saves/loads pre-quantized `Q4_G32` tensors to `/cache/tessera/*.tq4` for **`0.0 ms` re-quantization** on warm boot (`0.97 s` Gemma 4 E2B on AMD RX 7900 XT; `2.30 s` on RTX 4090; `0.44 s` Qwen2.5 in `kind`).
+  - Saves/loads pre-quantized `Q4_G32` tensors to `/cache/airlith/*.tq4` for **`0.0 ms` re-quantization** on warm boot (`0.97 s` Gemma 4 E2B on AMD RX 7900 XT; `2.30 s` on RTX 4090; `0.44 s` Qwen2.5 in `kind`).
 - **Production Kubernetes & Multi-Arch Release Engineering:**
-  - Added `PodDisruptionBudget`, Prometheus Operator `ServiceMonitor`, `HorizontalPodAutoscaler`, `terminationGracePeriodSeconds: 45`, Secret-backed `TESSERA_API_KEY`/`TESSERA_SIGNING_KEY`, and hardened non-privileged `securityContext` (`readOnlyRootFilesystem`, `drop: [ALL]`) to `charts/universal-llm-serving/`.
+  - Added `PodDisruptionBudget`, Prometheus Operator `ServiceMonitor`, `HorizontalPodAutoscaler`, `terminationGracePeriodSeconds: 45`, Secret-backed `AIRLITH_API_KEY`/`AIRLITH_SIGNING_KEY`, and hardened non-privileged `securityContext` (`readOnlyRootFilesystem`, `drop: [ALL]`) to `charts/universal-llm-serving/`.
   - Multi-arch `linux/amd64` + `linux/arm64` (NVIDIA DGX Spark) support in `Dockerfile`, `Dockerfile.universal`, `cuda_driver.rs`, `vulkan_driver.rs`, and `Makefile`.
-  - Automated end-to-end CI test suite (`tools/audit/test_tessera_suite.py`) and GitHub Actions CI, security, and release pipelines.
+  - Automated end-to-end CI test suite (`tools/audit/test_airlith_suite.py`) and GitHub Actions CI, security, and release pipelines.
 
 ### Fixed
 - **`jit-cache-sync` (`v0.1.2`):** Excluded node-local `*.tq4` quantized weight caches and `*.tmp` files from lightweight OCI JIT kernel cache tarballs, preventing sidecar `OOMKilled` (`256Mi` limit) while preserving fast persistent RWO PVC `.tq4` warm boots.
@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.5.0] - 2026-12-22
 
 ### Added
-- **Universal Open-Source Model Architecture Support (`tessera.tgraph.v2`):**
+- **Universal Open-Source Model Architecture Support (`airlith.graph.v2`):**
   - Backwards-compatible upgrade supporting Llama 2/3, Qwen 2/2.5/3, Mistral/Mixtral, Phi-3/4, DeepSeek, Gemma 2/3, and **Google Gemma 4 (`E2B`/`E4B` PLE, `26B-A4B` MoE, `31B` Dense)**.
   - Added universal `PagedAttn` (`head_dim=64/128/256/512`, sliding window, cross-layer KV sharing), proportional p-RoPE, per-head QK-Norm & weightless V-Norm, `GeGLU`, `ElemScale`, `CopySlice`, `LogitSoftcap`, `MoERouter`, `MoEExperts`, and Metaspace BPE (`262K` vocab) tokenizer.
   - Automatic host-RAM offload for oversized PLE embedding tables (`4.48 GiB -> 0 VRAM`).
@@ -60,17 +60,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - 2026-12-22
 
 ### Added
-- **Multi-Vendor Vulkan SPIR-V 1.3 Backend (`dlopen(libvulkan.so.1)`):** Pure-Rust binary SPIR-V synthesizer enabling a single `tessera-zero-sdk:universal` image across NVIDIA, AMD RDNA (RADV), and Intel Arc/UHD (ANV) with zero CUDA, ROCm, or oneAPI SDKs.
+- **Multi-Vendor Vulkan SPIR-V 1.3 Backend (`dlopen(libvulkan.so.1)`):** Pure-Rust binary SPIR-V synthesizer enabling a single `airlith-zero-sdk:universal` image across NVIDIA, AMD RDNA (RADV), and Intel Arc/UHD (ANV) with zero CUDA, ROCm, or oneAPI SDKs.
 
 ## [0.1.0] - 2026-12-22
 
 ### Added
 - **Option 1 (Modular Air-Gap Best Practices):** Stratified `vllm-jit` (`6.21 GB` vs `26 GB` stock, `294 MiB` update delta), virtual-PTX `edge-llama-cuda-ptx`, `edge-llama-vulkan`, zero-dependency Go CLIs (`airgap-sync`, `jit-cache-sync`), Universal Helm Chart (RWO PVCs only, zero RWX), and local `kind` air-gap simulation lab.
-- **Option 2 (TESSERA Zero-SDK Research Engine):** Initial `FROM scratch` pure-Rust PTX driver-direct engine (`5.97 MB`), declarative `.tgraph` cartridge exporter, and architecture whitepaper (`docs/whitepaper-tessera.md`).
+- **Option 2 (Airlith Zero-SDK Research Engine):** Initial `FROM scratch` pure-Rust PTX driver-direct engine (`5.97 MB`), declarative `.airgraph` cartridge exporter, and architecture whitepaper (`docs/whitepaper-airlith.md`).
 
-[0.6.0]: https://github.com/jfelixfalcon/TESSERA/releases/tag/v0.6.0
-[0.5.0]: https://github.com/jfelixfalcon/TESSERA/releases/tag/v0.5.0
-[0.4.0]: https://github.com/jfelixfalcon/TESSERA/releases/tag/v0.4.0
-[0.3.0]: https://github.com/jfelixfalcon/TESSERA/releases/tag/v0.3.0
-[0.2.0]: https://github.com/jfelixfalcon/TESSERA/releases/tag/v0.2.0
-[0.1.0]: https://github.com/jfelixfalcon/TESSERA/releases/tag/v0.1.0
+[0.6.0]: https://github.com/jfelixfalcon/Airlith/releases/tag/v0.6.0
+[0.5.0]: https://github.com/jfelixfalcon/Airlith/releases/tag/v0.5.0
+[0.4.0]: https://github.com/jfelixfalcon/Airlith/releases/tag/v0.4.0
+[0.3.0]: https://github.com/jfelixfalcon/Airlith/releases/tag/v0.3.0
+[0.2.0]: https://github.com/jfelixfalcon/Airlith/releases/tag/v0.2.0
+[0.1.0]: https://github.com/jfelixfalcon/Airlith/releases/tag/v0.1.0

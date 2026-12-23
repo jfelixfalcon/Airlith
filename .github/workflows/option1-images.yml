@@ -25,7 +25,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_PREFIX: ghcr.io/jfelixfalcon/tessera
+  IMAGE_PREFIX: ghcr.io/jfelixfalcon/airlith
 
 jobs:
   build-option1-edge:
@@ -58,7 +58,7 @@ jobs:
             ${{ env.IMAGE_PREFIX }}/edge-llama-vulkan:${{ inputs.tag }}
             ${{ env.IMAGE_PREFIX }}/edge-llama-vulkan:latest
           labels: |
-            org.opencontainers.image.source=https://github.com/jfelixfalcon/TESSERA
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
 
       - name: Build & push edge-llama-cuda-ptx
@@ -74,5 +74,5 @@ jobs:
             ${{ env.IMAGE_PREFIX }}/edge-llama-cuda-ptx:${{ inputs.tag }}
             ${{ env.IMAGE_PREFIX }}/edge-llama-cuda-ptx:latest
           labels: |
-            org.opencontainers.image.source=https://github.com/jfelixfalcon/TESSERA
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0

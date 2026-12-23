@@ -9,7 +9,7 @@ updates:
       - "ci"
 
   - package-ecosystem: "cargo"
-    directory: "/tessera/runtime"
+    directory: "/airlith/runtime"
     schedule:
       interval: "weekly"
     labels:
@@ -33,7 +33,7 @@ updates:
       - "go"
 
   - package-ecosystem: "docker"
-    directory: "/tessera/runtime"
+    directory: "/airlith/runtime"
     schedule:
       interval: "weekly"
     labels:

@@ -1,3 +1,3 @@
-module github.com/jfelixfalcon/TESSERA/tools/airgap-sync
+module github.com/jfelixfalcon/Airlith/tools/airgap-sync
 
 go 1.22

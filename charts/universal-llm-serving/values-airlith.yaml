@@ -1,6 +1,6 @@
-# Option 2 (Production-Hardened — TESSERA v0.6.0 Multi-Vendor Zero-SDK Micro-Engine)
+# Option 2 (Production-Hardened — Airlith v0.6.0 Multi-Vendor Zero-SDK Micro-Engine)
 # - Zero Python, Zero PyTorch, Zero CUDA SDK, Zero ROCm SDK, Zero oneAPI, Zero cuBLAS/cuDNN, Zero LLVM!
-# - Executes cryptographically verified (SHA-256 / optional HMAC-SHA256) declarative .tgraph cartridges:
+# - Executes cryptographically verified (SHA-256 / optional HMAC-SHA256) declarative .airgraph cartridges:
 #     * NVIDIA GPUs (x86_64 & ARM64 DGX Spark): dlopen(libcuda.so.1) -> pure-Rust PTX 8.0 synthesizer
 #     * AMD Radeon & Intel GPUs: dlopen(libvulkan.so.1) -> pure-Rust SPIR-V 1.3 binary synthesizer
 # - v0.6.0 Production Capabilities:
@@ -10,12 +10,12 @@
 #     * Bounded HTTP keep-alive worker pool, Bearer auth, split /health/live & /health/ready, Prometheus /metrics,
 #       graceful SIGTERM drain, zero-copy mmap host PLE, persistent `.tq4` quantized weight cache!
 # - Tag choices:
-#     * "v0.6.0-universal" (~96 MiB seed / ~700 KiB update delta): ONE universal image for NVIDIA + AMD RADV + Intel ANV
-#     * "v0.6.0"           (~2.4 MiB compressed / 7.5 MB disk, FROM scratch): ultra-slim NVIDIA/ABI-matched tag
+#     * "v0.6.0-universal" (~96 MiB seed / ~740 KiB update delta): ONE universal image for NVIDIA + AMD RADV + Intel ANV
+#     * "v0.6.0"           (~2.29 MB compressed / 7.36 MB disk, FROM scratch): ultra-slim NVIDIA/ABI-matched tag
 engine:
-  profile: "tessera"
+  profile: "airlith"
   image:
-    repository: "airgap-registry:5000/ai/tessera-zero-sdk"
+    repository: "airgap-registry:5000/ai/airlith-zero-sdk"
     tag: "v0.6.0-universal"
   port: 8090
   vllm:
@@ -30,7 +30,7 @@ jitCache:
   image:
     repository: "airgap-registry:5000/ai/jit-cache-sync"
     tag: "v0.1.2"
-  engineTag: "tessera-v0.6.0"
+  engineTag: "airlith-v0.6.0"
 
 hardware:
   vendor: "nvidia"

@@ -182,7 +182,7 @@ impl BpeTokenizer {
 
         let (byte_encoder, byte_decoder) = build_byte_tables();
         eprintln!(
-            "[tessera-tok] Loaded {:?} tokenizer: vocab={}, merges={}, specials={}",
+            "[airlith-tok] Loaded {:?} tokenizer: vocab={}, merges={}, specials={}",
             mode,
             vocab.len(),
             merges.len(),
@@ -470,7 +470,7 @@ impl BpeTokenizer {
         }
     }
 
-    /// Universal multi-architecture chat prompt formatter driven by `.tgraph` `chat_template`!
+    /// Universal multi-architecture chat prompt formatter driven by `.airgraph` `chat_template`!
     /// Supports `enable_thinking` (Gemma 4 `<|think|>` / Qwen3 open `<think>`).
     pub fn format_messages(
         &self,

@@ -1,5 +1,5 @@
 //! Pure-Rust FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 (zero external crypto crates!).
-//! Used for air-gap `.tgraph` cartridge integrity & optional HMAC signature enforcement.
+//! Used for air-gap `.airgraph` cartridge integrity & optional HMAC signature enforcement.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

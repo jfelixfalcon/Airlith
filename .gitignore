@@ -6,7 +6,7 @@
 bin/
 dist/
 target/
-tessera/runtime/target/
+airlith/runtime/target/
 *.tar
 *.tar.zst
 *.tar.gz

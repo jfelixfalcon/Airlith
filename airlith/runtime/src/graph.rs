@@ -24,7 +24,7 @@ pub struct KvLayerSpec {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TGraphDims {
+pub struct AirGraphDims {
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_layers: usize,
@@ -40,7 +40,7 @@ pub struct TGraphDims {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TGraphTokens {
+pub struct AirGraphTokens {
     pub bos_id: u32,
     pub eos_ids: Vec<u32>,
     #[serde(default)]
@@ -55,7 +55,7 @@ pub struct TGraphTokens {
     pub add_bos: bool,
 }
 
-impl TGraphTokens {
+impl AirGraphTokens {
     pub fn is_stop_token(&self, tok: u32) -> bool {
         if !self.stop_ids.is_empty() {
             return self.stop_ids.contains(&tok);
@@ -65,7 +65,7 @@ impl TGraphTokens {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TGraphSafety {
+pub struct AirGraphSafety {
     pub turing_complete: bool,
     pub arbitrary_code_execution: bool,
     pub verified_tensor_count: usize,
@@ -213,15 +213,15 @@ pub enum TileOp {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TGraphCartridge {
+pub struct AirGraphCartridge {
     pub schema: String,
     pub model_type: String,
     pub architectures: Vec<String>,
     pub weights_file: String,
     pub tokenizer_file: String,
-    pub dims: TGraphDims,
-    pub tokens: TGraphTokens,
-    pub safety: TGraphSafety,
+    pub dims: AirGraphDims,
+    pub tokens: AirGraphTokens,
+    pub safety: AirGraphSafety,
     pub graph_sha256: String,
     #[serde(default)]
     pub ops_sha256: Option<String>,
@@ -232,7 +232,7 @@ pub struct TGraphCartridge {
     pub ops: Vec<TileOp>,
 }
 
-impl TGraphCartridge {
+impl AirGraphCartridge {
     pub fn compute_canonical_ops_sha256(&self) -> String {
         let mut s = String::with_capacity(self.ops.len() * 64);
         s.push_str(&format!(
@@ -321,10 +321,10 @@ impl TGraphCartridge {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read cartridge {}: {e}", path.display()))?;
         let mut cart: Self =
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid .tgraph JSON: {e}"))?;
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid .airgraph/.tgraph JSON: {e}"))?;
 
-        if cart.schema != "tessera.tgraph.v1" && cart.schema != "tessera.tgraph.v2" {
-            return Err(format!("Unsupported .tgraph schema: {}", cart.schema));
+        if cart.schema != "airlith.graph.v2" && cart.schema != "tessera.tgraph.v2" && cart.schema != "tessera.tgraph.v1" {
+            return Err(format!("Unsupported cartridge schema: {}", cart.schema));
         }
         if cart.safety.turing_complete || cart.safety.arbitrary_code_execution {
             return Err("Security violation: cartridge is not declarative/non-Turing-complete".into());

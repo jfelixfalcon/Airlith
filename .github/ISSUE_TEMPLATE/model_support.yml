@@ -1,5 +1,5 @@
 name: Model Architecture Request
-description: Request .tgraph v2 cartridge support for a new open-source model family
+description: Request .airgraph v2 cartridge support for a new open-source model family
 title: "[Model]: "
 labels: ["model-support", "enhancement"]
 body:

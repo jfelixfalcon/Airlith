@@ -1,3 +1,3 @@
-module github.com/jfelixfalcon/TESSERA/tools/jit-cache-sync
+module github.com/jfelixfalcon/Airlith/tools/jit-cache-sync
 
 go 1.22

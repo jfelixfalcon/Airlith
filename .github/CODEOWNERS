@@ -1,9 +1,9 @@
-# Default code owner for TESSERA
+# Default code owner for Airlith
 * @jfelixfalcon
 
 # Explicit ownership for critical security & release paths
 /.github/ @jfelixfalcon
-/tessera/ @jfelixfalcon
+/airlith/ @jfelixfalcon
 /tools/ @jfelixfalcon
 /charts/ @jfelixfalcon
 /SECURITY.md @jfelixfalcon

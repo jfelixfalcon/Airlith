@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # ==============================================================================
-# TESSERA v0.6.0 Slim Multi-Arch Container (linux/amd64 + linux/arm64 DGX Spark!)
+# Airlith v0.6.0 Slim Multi-Arch Container (linux/amd64 + linux/arm64 DGX Spark!)
 # - ZERO Python, ZERO PyTorch, ZERO CUDA Toolkit, ZERO cuBLAS/cuDNN, ZERO LLVM!
 # - Natively cross-compiles pure-Rust binary on $BUILDPLATFORM (15s for arm64 —
 #   zero QEMU Rust compilation!) and copies ONLY the ~1.5-1.8 MB binary +
@@ -22,12 +22,12 @@ RUN set -eu \
          && rustup target add aarch64-unknown-linux-gnu \
          && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
               cargo build --release --target aarch64-unknown-linux-gnu \
-         && cp target/aarch64-unknown-linux-gnu/release/tessera-server /tessera-server; \
+         && cp target/aarch64-unknown-linux-gnu/release/airlith-server /airlith-server; \
        else \
          cargo build --release \
-         && cp target/release/tessera-server /tessera-server; \
+         && cp target/release/airlith-server /airlith-server; \
        fi \
-    && ls -lh /tessera-server
+    && ls -lh /airlith-server
 
 FROM --platform=$TARGETPLATFORM debian:bookworm-slim AS sysroot
 
@@ -42,7 +42,7 @@ RUN set -eu \
          LOADER_SRC="/lib64/ld-linux-x86-64.so.2"; \
          LOADER_DST="/rootfs/lib64/ld-linux-x86-64.so.2"; \
        fi \
-    && mkdir -p "/rootfs/lib/${TRIPLET}" /rootfs/lib /rootfs/lib64 /rootfs/models /rootfs/cache/tessera /rootfs/cache/nv /rootfs/tmp \
+    && mkdir -p "/rootfs/lib/${TRIPLET}" /rootfs/lib /rootfs/lib64 /rootfs/models /rootfs/cache/airlith /rootfs/cache/nv /rootfs/tmp \
     && chmod -R 0777 /rootfs/cache /rootfs/tmp \
     && cp -L "$LOADER_SRC" "$LOADER_DST" \
     && for lib in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1; do \
@@ -56,15 +56,15 @@ RUN set -eu \
     && ls -lh "/rootfs/lib/${TRIPLET}/"
 
 FROM scratch
-LABEL org.opencontainers.image.title="tessera-zero-sdk" \
-      org.opencontainers.image.description="TESSERA Zero-SDK Driver-Direct LLM Inference Engine (Slim FROM scratch)" \
-      org.opencontainers.image.source="https://github.com/jfelixfalcon/TESSERA" \
+LABEL org.opencontainers.image.title="airlith-zero-sdk" \
+      org.opencontainers.image.description="Airlith Zero-SDK Driver-Direct LLM Inference Engine (Slim FROM scratch)" \
+      org.opencontainers.image.source="https://github.com/jfelixfalcon/Airlith" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=sysroot /rootfs /
-COPY --from=builder /tessera-server /tessera-server
+COPY --from=builder /airlith-server /airlith-server
 ENV LD_LIBRARY_PATH=/host-nvidia-libs:/lib/x86_64-linux-gnu:/lib/aarch64-linux-gnu \
     CUDA_CACHE_PATH=/cache/nv \
     CUDA_CACHE_MAXSIZE=2147483648
 EXPOSE 8090
-ENTRYPOINT ["/tessera-server"]
+ENTRYPOINT ["/airlith-server"]
 CMD ["--host", "0.0.0.0", "--port", "8090"]

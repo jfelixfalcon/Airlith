@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in TESSERA runtime, cartridge exporter, Go CLIs, or Helm chart
+description: Report a bug in Airlith runtime, cartridge exporter, Go CLIs, or Helm chart
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -8,9 +8,9 @@ body:
     attributes:
       label: Component
       options:
-        - TESSERA Runtime (CUDA PTX)
-        - TESSERA Runtime (Vulkan SPIR-V)
-        - Cartridge Exporter (export_tgraph.py)
+        - Airlith Runtime (CUDA PTX)
+        - Airlith Runtime (Vulkan SPIR-V)
+        - Cartridge Exporter (export_graph.py)
         - Universal Helm Chart
         - airgap-sync / jit-cache-sync CLI
         - Option 1 (vllm-jit / edge-llama)

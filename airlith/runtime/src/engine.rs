@@ -7,7 +7,7 @@ use crate::kv_alloc::{RadixBlockAllocator, KV_BLOCK_SIZE};
 use crate::metrics::PrometheusMetrics;
 use crate::quant::quantize_bf16_to_q4_g32;
 use crate::sampler::{sample_next_token, JsonSchemaFsm, SamplingParams};
-use crate::tgraph::{MmapTensor, SafeTensorsStore, TGraphCartridge, TileOp};
+use crate::graph::{MmapTensor, SafeTensorsStore, AirGraphCartridge, TileOp};
 use crate::tokenizer::BpeTokenizer;
 use crate::vulkan_driver::VulkanBackend;
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,7 @@ impl EngineHandle {
         self.metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
         self.tx
             .send(req)
-            .map_err(|_| (503, "TESSERA scheduler thread exited".to_string()))
+            .map_err(|_| (503, "Airlith scheduler thread exited".to_string()))
     }
 }
 
@@ -145,9 +145,9 @@ pub struct LoadOptions {
     pub signing_key: Option<String>,
 }
 
-pub struct TesseraEngine {
+pub struct AirlithEngine {
     pub backend: Box<dyn GpuBackend>,
-    pub cartridge: TGraphCartridge,
+    pub cartridge: AirGraphCartridge,
     pub tokenizer: BpeTokenizer,
     pub autotune: AutotuneResult,
     pub exec_mode: String,
@@ -172,7 +172,7 @@ fn init_backend(pref: &str) -> Result<Box<dyn GpuBackend>, String> {
         "auto" => match CudaPtxBackend::init(0) {
             Ok(b) => Ok(Box::new(b)),
             Err(cuda_err) => {
-                eprintln!("[tessera] NVIDIA CUDA driver not active ({cuda_err}); probing multi-vendor Vulkan SPIR-V...");
+                eprintln!("[airlith] NVIDIA CUDA driver not active ({cuda_err}); probing multi-vendor Vulkan SPIR-V...");
                 match VulkanBackend::init() {
                     Ok(v) => Ok(Box::new(v)),
                     Err(vk_err) => Err(format!(
@@ -245,7 +245,7 @@ fn save_tq4_cache(path: &Path, items: &[(String, Vec<u8>, Vec<u8>)]) -> Result<(
     std::fs::rename(&tmp, path).map_err(|e| format!("rename tq4: {e}"))
 }
 
-impl TesseraEngine {
+impl AirlithEngine {
     pub fn load(model_dir: &Path, cache_dir: &Path, opts: &LoadOptions) -> Result<Self, String> {
         let max_batch_size = opts.max_batch_size.clamp(1, MAX_BATCH_SIZE);
         let max_seq_len = opts.max_seq_len;
@@ -254,15 +254,18 @@ impl TesseraEngine {
         let mut backend = init_backend(&opts.backend_pref)?;
         let binfo = backend.info().clone();
         eprintln!(
-            "[tessera] Driver-Direct GPU init (ZERO SDK!): vendor={} backend={} device={} (arch={}, driver={})",
+            "[airlith] Driver-Direct GPU init (ZERO SDK!): vendor={} backend={} device={} (arch={}, driver={})",
             binfo.vendor, binfo.backend_kind, binfo.device_name, binfo.arch_tag, binfo.driver_info
         );
 
-        let cart_path = model_dir.join("architecture.tgraph");
+        let cart_path = {
+            let p = model_dir.join("architecture.airgraph");
+            if p.exists() { p } else { model_dir.join("architecture.tgraph") }
+        };
         let (cartridge, crypto_integrity_verified) =
-            TGraphCartridge::load_and_verify(&cart_path, opts.signing_key.as_deref())?;
+            AirGraphCartridge::load_and_verify(&cart_path, opts.signing_key.as_deref())?;
         eprintln!(
-            "[tessera] Verified non-Turing-complete cartridge ({}, crypto_verified={}): {} ({} ops, template={}, head_dims={:?}, kv_layers={}, sha256={})",
+            "[airlith] Verified non-Turing-complete cartridge ({}, crypto_verified={}): {} ({} ops, template={}, head_dims={:?}, kv_layers={}, sha256={})",
             cartridge.schema,
             crypto_integrity_verified,
             cartridge.model_type,
@@ -286,22 +289,23 @@ impl TesseraEngine {
         let (ir_bytes, ir_filename, compile_ms) =
             backend.synthesize_and_compile(&head_dims_u32)?;
         eprintln!(
-            "[tessera] Synthesized {} bytes ({}) for head_dims={:?} -> host driver compiled in {:.1}ms",
+            "[airlith] Synthesized {} bytes ({}) for head_dims={:?} -> host driver compiled in {:.1}ms",
             ir_bytes.len(),
             ir_filename,
             head_dims_u32,
             compile_ms
         );
 
-        let tessera_cache = cache_dir.join("tessera");
-        let _ = std::fs::create_dir_all(&tessera_cache);
-        let _ = std::fs::write(tessera_cache.join(ir_filename), &ir_bytes);
+        let airlith_cache = cache_dir.join("airlith");
+        let _ = std::fs::create_dir_all(&airlith_cache);
+        let _ = std::fs::write(airlith_cache.join(ir_filename), &ir_bytes);
 
         // 2. Load weights with zero-copy mmap host PLE + persistent .tq4 quantized cache!
         let w_t0 = Instant::now();
         let mut st = SafeTensorsStore::open(model_dir, &cartridge.weights_file)?;
 
-        let host_embed_threshold: usize = std::env::var("TESSERA_HOST_EMBED_MB")
+        let host_embed_threshold: usize = std::env::var("AIRLITH_HOST_EMBED_MB")
+            .or_else(|_| std::env::var("TESSERA_HOST_EMBED_MB"))
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(1536)
@@ -404,7 +408,7 @@ impl TesseraEngine {
         }
 
         // Check persistent .tq4 quantized weight cache (skips BF16 read + CPU quantize on warm boots!)
-        let tq4_path = tessera_cache.join(format!("weights-q4-{}.tq4", &cartridge.graph_sha256[..16]));
+        let tq4_path = airlith_cache.join(format!("weights-q4-{}.tq4", &cartridge.graph_sha256[..16]));
         let mut cached_tq4: Option<HashMap<String, (Vec<u8>, Vec<u8>)>> =
             if opts.weight_cache_enabled && quant_mode == QuantMode::Int4 && !q4_needed.is_empty() {
                 load_tq4_cache(&tq4_path).filter(|m| {
@@ -420,7 +424,7 @@ impl TesseraEngine {
         let weight_cache_hit = cached_tq4.is_some();
         if weight_cache_hit {
             eprintln!(
-                "[tessera] TQ4_WEIGHT_CACHE_HIT loading {} pre-quantized Q4 tensors from {}",
+                "[airlith] TQ4_WEIGHT_CACHE_HIT loading {} pre-quantized Q4 tensors from {}",
                 q4_needed.len(),
                 tq4_path.display()
             );
@@ -449,7 +453,7 @@ impl TesseraEngine {
                         host_offload_bytes += raw_len;
                         host_embed_mmap = true;
                         eprintln!(
-                            "[tessera] Zero-copy mmap PLE table `{}` ({:.1} MiB BF16 -> 0 VRAM, 0 heap copy!)",
+                            "[airlith] Zero-copy mmap PLE table `{}` ({:.1} MiB BF16 -> 0 VRAM, 0 heap copy!)",
                             name,
                             raw_len as f64 / (1024.0 * 1024.0)
                         );
@@ -523,17 +527,17 @@ impl TesseraEngine {
             let st0 = Instant::now();
             match save_tq4_cache(&tq4_path, &tq4_to_save) {
                 Ok(()) => eprintln!(
-                    "[tessera] Saved persistent .tq4 weight cache ({} tensors, {:.1} MiB) in {:.2}s",
+                    "[airlith] Saved persistent .tq4 weight cache ({} tensors, {:.1} MiB) in {:.2}s",
                     tq4_to_save.len(),
                     vram_linear_bytes as f64 / (1024.0 * 1024.0),
                     st0.elapsed().as_secs_f64()
                 ),
-                Err(e) => eprintln!("[tessera] Note: skipping .tq4 weight cache write ({e})"),
+                Err(e) => eprintln!("[airlith] Note: skipping .tq4 weight cache write ({e})"),
             }
         }
 
         eprintln!(
-            "[tessera] Weights ready in {:.2}s (quant_ms={:.1}, cache_hit={}, q4={:.1} MiB, gpu_bf16={:.1} MiB, host_ple={:.1} MiB mmap={})",
+            "[airlith] Weights ready in {:.2}s (quant_ms={:.1}, cache_hit={}, q4={:.1} MiB, gpu_bf16={:.1} MiB, host_ple={:.1} MiB mmap={})",
             w_t0.elapsed().as_secs_f64(),
             quant_ms,
             weight_cache_hit,
@@ -581,7 +585,7 @@ impl TesseraEngine {
         backend.copy_htod(block_table_gpu, bt_bytes)?;
 
         eprintln!(
-            "[tessera] Dynamic BF16 Radix PagedAttention pool: {} physical blocks ({} tok capacity) x {} KV layers = {:.1} MiB VRAM (2x compact!)",
+            "[airlith] Dynamic BF16 Radix PagedAttention pool: {} physical blocks ({} tok capacity) x {} KV layers = {:.1} MiB VRAM (2x compact!)",
             total_kv_blocks,
             total_kv_blocks * KV_BLOCK_SIZE,
             d.kv_layers.len(),
@@ -589,7 +593,7 @@ impl TesseraEngine {
         );
 
         // 4. Hardware-in-the-Loop 2-Shape Micro-Autotuner
-        let cache_file = tessera_cache.join(format!(
+        let cache_file = airlith_cache.join(format!(
             "autotune-v6-{}-{}-{}-{}.json",
             quant_mode.as_str(),
             binfo.backend_kind,
@@ -610,7 +614,7 @@ impl TesseraEngine {
                     .copied();
                 if let (Some(w_cfg), Some(n_cfg)) = (w_opt, n_opt) {
                     eprintln!(
-                        "[tessera] AUTOTUNE_CACHE_HIT wide={} narrow={} ({:.4} ms, {:.2}x)",
+                        "[airlith] AUTOTUNE_CACHE_HIT wide={} narrow={} ({:.4} ms, {:.2}x)",
                         cached.winner_name,
                         cached.narrow_winner_name,
                         cached.winner_ms,
@@ -930,7 +934,7 @@ impl TesseraEngine {
         let exec_mode = backend.compile_execution_plan(&layer_ops, &head_ops, argmax_out_gpu)?;
 
         eprintln!(
-            "[tessera] Ready in {:.2}s (model={}, vendor={}, backend={}, quant={}, kv=bf16, max_batch={}, exec={}, fused={} res+norm + {} gate+up+act)",
+            "[airlith] Ready in {:.2}s (model={}, vendor={}, backend={}, quant={}, kv=bf16, max_batch={}, exec={}, fused={} res+norm + {} gate+up+act)",
             t0.elapsed().as_secs_f64(),
             cartridge.model_type,
             binfo.vendor,
@@ -966,7 +970,7 @@ impl TesseraEngine {
     fn run_autotuner(
         backend: &dyn GpuBackend,
         quant_mode: QuantMode,
-        cartridge: &TGraphCartridge,
+        cartridge: &AirGraphCartridge,
         weights: &HashMap<String, WeightRef>,
         bufs: &HashMap<String, GpuBuf>,
         cache_file: &Path,
@@ -1098,7 +1102,7 @@ impl TesseraEngine {
             candidates_tested: candidates.len(),
         };
         eprintln!(
-            "[tessera-autotune] WINNER ({}, {}): wide={} ({:.4} ms, {:.2}x) | narrow={} ({:.4} ms) parity={:.2e}",
+            "[airlith-autotune] WINNER ({}, {}): wide={} ({:.4} ms, {:.2}x) | narrow={} ({:.4} ms) parity={:.2e}",
             binfo.vendor, quant_mode.as_str(), result.winner_name, result.winner_ms, result.speedup_x,
             result.narrow_winner_name, best_narrow_ms, result.max_abs_err
         );
@@ -1193,7 +1197,7 @@ impl ActiveSeq {
 }
 
 pub fn spawn_scheduler(
-    mut engine: TesseraEngine,
+    mut engine: AirlithEngine,
     draining: Arc<AtomicBool>,
     max_queue: usize,
 ) -> EngineHandle {
@@ -1225,15 +1229,15 @@ pub fn spawn_scheduler(
 
     let metrics_bg = Arc::clone(&metrics);
     thread::Builder::new()
-        .name("tessera-scheduler".to_string())
+        .name("airlith-scheduler".to_string())
         .spawn(move || {
             if let Err(e) = engine.backend.bind_thread() {
-                eprintln!("[tessera-sched] FATAL bind_thread failed: {e}");
+                eprintln!("[airlith-sched] FATAL bind_thread failed: {e}");
                 return;
             }
             run_scheduler_loop(&mut engine, rx, metrics_bg);
         })
-        .expect("Failed to spawn tessera-scheduler thread");
+        .expect("Failed to spawn airlith-scheduler thread");
 
     EngineHandle {
         info,
@@ -1245,7 +1249,7 @@ pub fn spawn_scheduler(
 }
 
 fn try_admit_request(
-    engine: &TesseraEngine,
+    engine: &AirlithEngine,
     req: InferRequest,
     slot_id: usize,
     kv_alloc: &mut RadixBlockAllocator,
@@ -1424,7 +1428,7 @@ fn seal_completed_blocks(
 }
 
 fn handle_predicted_token(
-    engine: &TesseraEngine,
+    engine: &AirlithEngine,
     seq: &mut ActiveSeq,
     next_tok: u32,
     metrics: &PrometheusMetrics,
@@ -1581,7 +1585,7 @@ fn handle_predicted_token(
 }
 
 fn run_scheduler_loop(
-    engine: &mut TesseraEngine,
+    engine: &mut AirlithEngine,
     rx: mpsc::Receiver<InferRequest>,
     metrics: Arc<PrometheusMetrics>,
 ) {
@@ -1628,7 +1632,7 @@ fn run_scheduler_loop(
                 }
                 Err((None, e)) => {
                     free_slots.push(slot_id);
-                    eprintln!("[tessera-sched] Request rejected: {e}");
+                    eprintln!("[airlith-sched] Request rejected: {e}");
                 }
             }
         }
@@ -1805,7 +1809,7 @@ fn run_scheduler_loop(
                 std::slice::from_raw_parts(host_bt.as_ptr() as *const u8, host_bt.len() * 4)
             };
             if let Err(e) = engine.backend.copy_htod(engine.block_table_buf, bt_bytes) {
-                eprintln!("[tessera-sched] block_table upload error: {e}");
+                eprintln!("[airlith-sched] block_table upload error: {e}");
             }
             bt_dirty = false;
         }
@@ -1841,7 +1845,7 @@ fn run_scheduler_loop(
                                 .collect(),
                         ),
                         Err(e) => {
-                            eprintln!("[tessera-sched] logits D2H failed: {e}");
+                            eprintln!("[airlith-sched] logits D2H failed: {e}");
                             None
                         }
                     }
@@ -1871,7 +1875,7 @@ fn run_scheduler_loop(
                 }
             }
             Err(e) => {
-                eprintln!("[tessera-sched] run_batch error: {e}");
+                eprintln!("[airlith-sched] run_batch error: {e}");
                 for seq in &mut active {
                     metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                     let _ = seq.resp_tx.send(StreamEvent::Error(e.clone()));
