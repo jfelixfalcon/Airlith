@@ -18,7 +18,14 @@ def validate_http_url(raw_url: str) -> str:
     return raw_url
 
 
-def run_single(base_url: str, model: str, prompt: str, max_tokens: int, json_mode: bool) -> dict:
+def run_single(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    json_mode: bool,
+    api_key: str = "local",
+) -> dict:
     base_url = validate_http_url(base_url)
     payload: dict = {
         "model": model,
@@ -46,10 +53,13 @@ def run_single(base_url: str, model: str, prompt: str, max_tokens: int, json_mod
             },
         }
 
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        headers=headers,
         method="POST",
     )
 
@@ -109,6 +119,7 @@ def main() -> None:
     p.add_argument("--concurrency", type=int, default=4)
     p.add_argument("--requests", type=int, default=8)
     p.add_argument("--max-tokens", type=int, default=64)
+    p.add_argument("--api-key", default="local", help="Bearer API key (optional)")
     p.add_argument("--json-mode", action="store_true")
     p.add_argument(
         "--prompt",
@@ -120,7 +131,15 @@ def main() -> None:
     results: list[dict] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futs = [
-            pool.submit(run_single, args.base_url, args.model, args.prompt, args.max_tokens, args.json_mode)
+            pool.submit(
+                run_single,
+                args.base_url,
+                args.model,
+                args.prompt,
+                args.max_tokens,
+                args.json_mode,
+                args.api_key,
+            )
             for _ in range(args.requests)
         ]
         for fut in concurrent.futures.as_completed(futs):

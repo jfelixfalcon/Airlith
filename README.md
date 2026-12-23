@@ -112,42 +112,151 @@ All three models execute on the **exact same `airlith-zero-sdk:v0.6.0-universal`
 
 ---
 
-## Quickstart (Run Any Open-Source Model — Including Google Gemma 4!)
+## Quickstart (Run & Stress-Test Every Deployment Variant)
+
+### 1. Export & Optionally HMAC-Sign Any Open-Source Model Cartridge (Option 2)
 
 ```bash
-# 1. Export & optionally HMAC-sign ANY HF checkpoint (Gemma 4, Qwen3, Llama 3, Mistral, Phi-4, etc.):
-python3 airlith/exporter/export_graph.py --model-dir /path/to/gemma-4-E2B-it --signing-key "$AIRLITH_SIGNING_KEY"
+# Works with Gemma 4 (E2B/E4B/26B-A4B/31B), Qwen2.5/3, Llama 3, Mistral, Phi-4, DeepSeek, etc.:
+python3 airlith/exporter/export_graph.py \
+  --model-dir /path/to/gemma-4-E2B-it \
+  --signing-key "$AIRLITH_SIGNING_KEY"
 # -> Emits /path/to/gemma-4-E2B-it/architecture.airgraph (173 KiB, SHA-256 + HMAC-SHA256 verified!)
+```
 
-# 2. Run Google Gemma 4 E2B-it on ANY NVIDIA, AMD Radeon, or Intel GPU (ZERO CUDA/ROCm/oneAPI SDKs!):
+### 2. Local Docker Run (Zero CUDA / ROCm / oneAPI SDKs)
+
+```bash
+# Airlith Universal (v0.6.2-universal) — AMD Radeon or Intel Arc/UHD via /dev/dri:
 docker run --rm --device /dev/dri -p 8090:8090 \
   -v /path/to/models:/models:ro -v /path/to/cache:/cache \
   ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:v0.6.2-universal \
   --model /models/gemma-4-E2B-it --served-model-name gemma-4-e2b-it --cache-dir /cache \
   --backend auto --quant int4 --max-batch-size 16 --max-model-len 2048 --api-key my-secret
 
-# 3. Run the automated v0.6 Production CI Verification Suite (11 checks: probes, /metrics, auth, sampling, JSON FSM, tools, Radix cache!):
-python3 tools/audit/test_airlith_suite.py --base-url http://127.0.0.1:8090 --model gemma-4-e2b-it --api-key my-secret --expect-auth
+# Airlith Slim (v0.6.2, 7.37 MB FROM scratch) — NVIDIA x86_64 or ARM64 DGX Spark:
+docker run --rm --gpus all -p 8090:8090 \
+  -v /path/to/models:/models:ro -v /path/to/cache:/cache \
+  ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:v0.6.2 \
+  --model /models/gemma-4-E2B-it --served-model-name gemma-4-e2b-it --cache-dir /cache \
+  --backend cuda --quant int4 --max-batch-size 16 --max-model-len 2048
+```
 
-# 4. Deploy into any Kubernetes cluster via OCI Helm Chart (Pod Security Standard "restricted" enabled by default!):
+### 3. Deploy Any Variant to Kubernetes (One Universal OCI Helm Chart `0.6.2`)
+
+All Option 1 and Option 2 profiles deploy through the same OCI chart (`oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving`, version `0.6.2`, Pod Security Standard `restricted` enabled by default):
+
+```bash
+# --- Option 2A: Airlith Universal on NVIDIA (Google Gemma 4 E2B-it) ---
 helm upgrade --install airlith-gemma4 oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving \
-  --version 0.6.2 \
-  -n airlith --create-namespace \
+  --version 0.6.2 -n airlith --create-namespace \
   -f charts/universal-llm-serving/values-airlith-gemma4.yaml \
   --set pdb.enabled=true
-# Optional production add-ons (when Prometheus Operator & Secrets exist) / internal air-gap registry override:
-#   --set metrics.serviceMonitor.enabled=true --set auth.apiKeySecretName=airlith-api-key \
+
+# --- Option 2B: Airlith Slim (7.37 MB FROM scratch) for ultra-constrained air-gap / DGX Spark ---
+helm upgrade --install airlith-slim oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving \
+  --version 0.6.2 -n airlith --create-namespace \
+  -f charts/universal-llm-serving/values-airlith.yaml \
+  --set engine.image.tag=v0.6.2 \
+  --set model.path=/models/Qwen2.5-0.5B-Instruct --set model.servedName=qwen2.5-0.5b
+
+# --- Option 2C: Airlith Universal on AMD Radeon or Intel Arc/UHD (ZERO ROCm / ZERO oneAPI!) ---
+helm upgrade --install airlith-amd oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving \
+  --version 0.6.2 -n airlith --create-namespace \
+  -f charts/universal-llm-serving/values-airlith-amd-intel.yaml \
+  --set model.path=/models/gemma-4-E2B-it --set model.servedName=gemma-4-e2b-it
+
+# --- Option 1A: Modular JIT vLLM (NVIDIA x86_64, DGX Spark ARM64, AMD ROCm, or Intel XPU) ---
+# Swap preset file: values-nvidia-jit.yaml | values-dgx-spark.yaml | values-amd-rocm.yaml | values-intel-xpu.yaml
+helm upgrade --install vllm-jit oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving \
+  --version 0.6.2 -n airlith --create-namespace \
+  -f charts/universal-llm-serving/values-nvidia-jit.yaml \
+  --set model.path=/models/Qwen2.5-0.5B-Instruct --set model.servedName=qwen2.5-0.5b
+
+# --- Option 1B/C: Edge-Native llama.cpp GGUF (Vulkan SPIR-V or CUDA 80-virtual PTX) ---
+helm upgrade --install edge-vulkan oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving \
+  --version 0.6.2 -n airlith --create-namespace \
+  -f charts/universal-llm-serving/values-edge-native.yaml \
+  --set model.path=/models/qwen2.5-0.5b-instruct-q4_k_m.gguf --set model.servedName=qwen2.5-0.5b
+# For CUDA PTX-only GGUF, add: --set engine.image.repository=airgap-registry:5000/ai/edge-llama-cuda-ptx
+```
+
+<details>
+<summary><strong>Common Helm Overrides (Local <code>kind</code>, Air-Gap Registries, Prometheus &amp; Auth Secrets)</strong></summary>
+
+```bash
+# Local kind cluster with host-mounted models & no local OCI JIT cache registry:
+#   --set model.storageMode=hostPath --set model.hostPath=/models --set jitCache.enabled=false
+#
+# Air-gapped cluster pointing at your internal OCI registry:
 #   --set engine.image.repository=airgap-registry:5000/ai/airlith-zero-sdk \
-#   --set jitCache.image.repository=airgap-registry:5000/ai/jit-cache-sync
+#   --set jitCache.image.repository=airgap-registry:5000/ai/jit-cache-sync \
+#   --set jitCache.registry=http://airgap-registry:5000
+#
+# Production Prometheus ServiceMonitor + Bearer API Key & HMAC cartridge verification Secrets:
+#   --set metrics.serviceMonitor.enabled=true \
+#   --set auth.apiKeySecretName=airlith-api-key \
+#   --set security.signingKeySecretName=airlith-signing-key
+#
+# Local kind WITHOUT NVIDIA GPU Operator (raw host device passthrough via ./kind/setup-airgap-lab.sh):
+#   --set hardware.resourceName="" --set hardware.gpuCount=0 \
+#   --set hardware.hostGpuPassthrough.enabled=true \
+#   --set hardware.hostGpuPassthrough.hostDriverLibsPath=/host-nvidia-libs
+```
 
-# 5. Inspect the running local air-gap kind lab (all 4 Option 1 + Option 2 deployments live!):
-kubectl --context kind-airgap-llm-lab get pods,pvc,svc -o wide
+</details>
 
-# 6. Air-gap OCI delta export/import between registries (:5001 -> :5002):
+### 4. Stress-Test, Benchmark & Verify Deployed Models
+
+Port-forward your Kubernetes Service (or point `--base-url` directly at a Docker/bare-metal host):
+
+```bash
+# Forward the deployed Kubernetes Service locally to :8090
+kubectl -n airlith port-forward svc/airlith-gemma4-universal-llm-serving 8090:80 &
+
+# A. Functional & Production CI Verification Suite (11 checks: probes, /metrics, auth, seeded sampling,
+#    stop strings, typed nested JSON Schema FSM, OpenAI tools, /v1/completions, SSE usage, Radix CoW cache)
+python3 tools/audit/test_airlith_suite.py \
+  --base-url http://127.0.0.1:8090 \
+  --model gemma-4-e2b-it
+# (Add `--api-key my-secret --expect-auth` when Bearer auth is enabled.)
+
+# B. Single-Stream Latency Baseline (TTFT & ms/tok)
+python3 tools/audit/bench_openai.py \
+  --base-url http://127.0.0.1:8090 \
+  --model gemma-4-e2b-it \
+  --concurrency 1 --requests 4 --max-tokens 128
+
+# C. High-Concurrency Continuous-Batching Stress Test (16 parallel streams × 64 requests)
+python3 tools/audit/bench_openai.py \
+  --base-url http://127.0.0.1:8090 \
+  --model gemma-4-e2b-it \
+  --concurrency 16 --requests 64 --max-tokens 128
+
+# D. Structured JSON Schema FSM Stress Test Under Concurrent Load (validates 100% schema adherence)
+python3 tools/audit/bench_openai.py \
+  --base-url http://127.0.0.1:8090 \
+  --model gemma-4-e2b-it \
+  --concurrency 8 --requests 32 --max-tokens 96 --json-mode
+
+# E. Inspect Live Prometheus Telemetry (throughput, TTFT histogram, Radix prefix reuse, KV occupancy)
+curl -fsS http://127.0.0.1:8090/metrics | grep -E '^airlith_(tokens_generated|requests_total|prefix_cache|kv_cache|ttft_seconds_count)'
+```
+
+### 5. Local Air-Gap `kind` Lab & OCI Delta Sync (`airgap-sync`)
+
+```bash
+# Spin up the 2-registry (:5001 connected -> :5002 air-gap) + GPU-enabled kind simulation lab:
+make lab-up && make tools
+
+# Export ONLY changed OCI layer blobs between registries (91-99.8% bandwidth saved on updates):
 ./bin/airgap-sync export -registry http://localhost:5001 \
   -images ai/airlith-zero-sdk:v0.6.2,ai/airlith-zero-sdk:v0.6.2-universal \
   -ledger .lab-bundles/synced-digests.json -update-ledger -out .lab-bundles/airlith-v062-delta.tar.zst
 ./bin/airgap-sync import -registry http://localhost:5002 -in .lab-bundles/airlith-v062-delta.tar.zst
+
+# Audit container size & enforce a hard MB budget:
+python3 tools/audit/audit_image.py ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:v0.6.2 --max-mb 12
 ```
 
 ---
