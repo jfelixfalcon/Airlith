@@ -34,8 +34,10 @@ jobs:
 
       - name: Resolve version metadata
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG}"
           VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -281,9 +283,10 @@ jobs:
       - name: Login & push Helm OCI chart to GHCR
         env:
           VER: ${{ needs.resolve-tag.outputs.version }}
+          GHCR_ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${GHCR_ACTOR}" --password-stdin
           helm push "dist/universal-llm-serving-${VER}.tgz" "oci://${IMAGE_PREFIX}/charts"
 
   create-github-release:

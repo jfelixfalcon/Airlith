@@ -49,6 +49,7 @@ RUN set -eu \
 FROM ubuntu:24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/cache \
     LD_LIBRARY_PATH=/app/lib
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -57,12 +58,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libvulkan1 \
       libcurl4t64 \
     && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r -g 65532 airlith \
+    && useradd -r -u 65532 -g 65532 -d /cache -s /usr/sbin/nologin airlith \
     && mkdir -p /app/lib /models /cache \
     && chmod -R 0777 /cache
 
 COPY --from=builder /out/bin/llama-server /app/llama-server
 COPY --from=builder /out/lib/ /app/lib/
 
+USER 65532:65532
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
 ENTRYPOINT ["/app/llama-server"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]

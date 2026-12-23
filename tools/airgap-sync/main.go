@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -25,7 +26,66 @@ const (
 	mediaTypeDockerManifestList = "application/vnd.docker.distribution.manifest.list.v2+json"
 	mediaTypeOCIManifest        = "application/vnd.oci.image.manifest.v1+json"
 	mediaTypeOCIIndex           = "application/vnd.oci.image.index.v1+json"
+	maxManifestBytes            = int64(16 << 20) // 16 MiB max OCI manifest/index JSON
+	maxTarEntryBytes            = int64(64 << 30) // 64 GiB max single OCI blob in bundle
 )
+
+var (
+	sha256DigestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
+	validRepoRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,254}$`)
+	validRefRe     = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._:@-]{0,254}$`)
+)
+
+func parseSHA256Digest(d string) (string, error) {
+	m := sha256DigestRe.FindStringSubmatch(d)
+	if len(m) != 2 {
+		return "", fmt.Errorf("invalid sha256 digest %q", d)
+	}
+	return m[1], nil
+}
+
+func validateRepo(repo string) error {
+	if !validRepoRe.MatchString(repo) || strings.Contains(repo, "..") {
+		return fmt.Errorf("invalid repository name %q", repo)
+	}
+	return nil
+}
+
+func validateRef(ref string) error {
+	if !validRefRe.MatchString(ref) || strings.Contains(ref, "..") {
+		return fmt.Errorf("invalid image reference %q", ref)
+	}
+	return nil
+}
+
+func safeJoin(baseDir, relPath string) (string, error) {
+	if relPath == "" || strings.ContainsRune(relPath, 0) {
+		return "", fmt.Errorf("invalid empty or NUL path %q", relPath)
+	}
+	if filepath.IsAbs(relPath) || strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, `\`) {
+		return "", fmt.Errorf("absolute path not allowed: %q", relPath)
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absBase, relPath))
+	if err != nil {
+		return "", err
+	}
+	prefix := absBase + string(os.PathSeparator)
+	if absTarget != absBase && !strings.HasPrefix(absTarget, prefix) {
+		return "", fmt.Errorf("path escapes destination directory: %q", relPath)
+	}
+	return absTarget, nil
+}
+
+func shortDigest(d string) string {
+	if len(d) > 19 {
+		return d[:19]
+	}
+	return d
+}
 
 type Descriptor struct {
 	MediaType string            `json:"mediaType"`
@@ -89,6 +149,12 @@ func NewRegistryClient(baseURL string) *RegistryClient {
 }
 
 func (c *RegistryClient) GetManifest(repo, ref string) ([]byte, string, string, error) {
+	if err := validateRepo(repo); err != nil {
+		return nil, "", "", err
+	}
+	if err := validateRef(ref); err != nil {
+		return nil, "", "", err
+	}
 	reqURL := fmt.Sprintf("%s/v2/%s/manifests/%s", c.BaseURL, repo, ref)
 	req, err := http.NewRequest("GET", reqURL, nil)
 	if err != nil {
@@ -111,13 +177,19 @@ func (c *RegistryClient) GetManifest(repo, ref string) ([]byte, string, string, 
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, "", "", fmt.Errorf("GET %s failed (%d): %s", reqURL, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
 	if err != nil {
 		return nil, "", "", err
+	}
+	if int64(len(body)) > maxManifestBytes {
+		return nil, "", "", fmt.Errorf("manifest from %s exceeds max size (%d bytes)", reqURL, maxManifestBytes)
 	}
 	sum := sha256.Sum256(body)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
 	if hdr := resp.Header.Get("Docker-Content-Digest"); hdr != "" {
+		if _, err := parseSHA256Digest(hdr); err != nil {
+			return nil, "", "", fmt.Errorf("invalid Docker-Content-Digest header: %w", err)
+		}
 		digest = hdr
 	}
 	mt := resp.Header.Get("Content-Type")
@@ -125,6 +197,12 @@ func (c *RegistryClient) GetManifest(repo, ref string) ([]byte, string, string, 
 }
 
 func (c *RegistryClient) HeadBlob(repo, digest string) (bool, error) {
+	if err := validateRepo(repo); err != nil {
+		return false, err
+	}
+	if _, err := parseSHA256Digest(digest); err != nil {
+		return false, err
+	}
 	reqURL := fmt.Sprintf("%s/v2/%s/blobs/%s", c.BaseURL, repo, digest)
 	req, err := http.NewRequest("HEAD", reqURL, nil)
 	if err != nil {
@@ -145,6 +223,12 @@ func (c *RegistryClient) HeadBlob(repo, digest string) (bool, error) {
 }
 
 func (c *RegistryClient) DownloadBlobToFile(repo, digest, dstPath string) (int64, error) {
+	if err := validateRepo(repo); err != nil {
+		return 0, err
+	}
+	if _, err := parseSHA256Digest(digest); err != nil {
+		return 0, err
+	}
 	reqURL := fmt.Sprintf("%s/v2/%s/blobs/%s", c.BaseURL, repo, digest)
 	resp, err := c.HTTP.Get(reqURL)
 	if err != nil {
@@ -162,21 +246,38 @@ func (c *RegistryClient) DownloadBlobToFile(repo, digest, dstPath string) (int64
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
 
 	hasher := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, hasher), resp.Body)
-	if err != nil {
-		return 0, err
+	n, copyErr := io.Copy(io.MultiWriter(f, hasher), resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(dstPath)
+		return 0, copyErr
+	}
+	if closeErr != nil {
+		os.Remove(dstPath)
+		return 0, closeErr
 	}
 	got := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
 	if got != digest {
+		os.Remove(dstPath)
 		return 0, fmt.Errorf("digest mismatch for %s: got %s", digest, got)
 	}
 	return n, nil
 }
 
 func (c *RegistryClient) MountBlob(destRepo, fromRepo, digest string) (bool, error) {
+	if err := validateRepo(destRepo); err != nil {
+		return false, err
+	}
+	if fromRepo != "" {
+		if err := validateRepo(fromRepo); err != nil {
+			return false, err
+		}
+	}
+	if _, err := parseSHA256Digest(digest); err != nil {
+		return false, err
+	}
 	exists, err := c.HeadBlob(destRepo, digest)
 	if err != nil {
 		return false, err
@@ -268,6 +369,12 @@ func (c *RegistryClient) UploadBlobFromFile(repo, digest, srcPath string) error 
 }
 
 func (c *RegistryClient) PutManifest(repo, ref, mediaType string, data []byte) error {
+	if err := validateRepo(repo); err != nil {
+		return err
+	}
+	if err := validateRef(ref); err != nil {
+		return err
+	}
 	reqURL := fmt.Sprintf("%s/v2/%s/manifests/%s", c.BaseURL, repo, ref)
 	req, err := http.NewRequest("PUT", reqURL, bytes.NewReader(data))
 	if err != nil {
@@ -290,18 +397,25 @@ func (c *RegistryClient) PutManifest(repo, ref, mediaType string, data []byte) e
 }
 
 func resolveLocation(baseURL, loc string) (string, error) {
-	if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
-		return loc, nil
-	}
 	base, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
+	}
+	if (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+		return "", fmt.Errorf("invalid registry base URL %q", baseURL)
 	}
 	rel, err := url.Parse(loc)
 	if err != nil {
 		return "", err
 	}
-	return base.ResolveReference(rel).String(), nil
+	resolved := base.ResolveReference(rel)
+	if resolved.Scheme != "http" && resolved.Scheme != "https" {
+		return "", fmt.Errorf("unsupported upload location scheme %q", resolved.Scheme)
+	}
+	if !strings.EqualFold(resolved.Host, base.Host) {
+		return "", fmt.Errorf("upload location host %q does not match registry host %q", resolved.Host, base.Host)
+	}
+	return resolved.String(), nil
 }
 
 func parseImageRef(img string) (string, string, error) {
@@ -414,7 +528,7 @@ func cmdInspect(args []string) error {
 	fmt.Printf("Config: %s (%s)\nLayers (%d):\n", man.Config.Digest, humanBytes(man.Config.Size), len(man.Layers))
 	for i, l := range man.Layers {
 		total += l.Size
-		fmt.Printf("  [%02d] %s  %10s  %s\n", i, l.Digest[:19], humanBytes(l.Size), l.MediaType)
+		fmt.Printf("  [%02d] %s  %10s  %s\n", i, shortDigest(l.Digest), humanBytes(l.Size), l.MediaType)
 	}
 	fmt.Printf("Total Compressed Size: %s (%d bytes)\n", humanBytes(total), total)
 	return nil
@@ -478,11 +592,19 @@ func cmdExport(args []string) error {
 				if err := json.Unmarshal(childRaw, &childMan); err != nil {
 					return err
 				}
-				childFile := filepath.Join("manifests", strings.ReplaceAll(childDig, ":", "_")+".json")
+				childHex, err := parseSHA256Digest(childDig)
+				if err != nil {
+					return err
+				}
+				childFile := filepath.Join("manifests", "sha256_"+childHex+".json")
+				childPath, err := safeJoin(tmpDir, childFile)
+				if err != nil {
+					return err
+				}
 				if err := os.MkdirAll(filepath.Join(tmpDir, "manifests"), 0o755); err != nil {
 					return err
 				}
-				if err := os.WriteFile(filepath.Join(tmpDir, childFile), childRaw, 0o644); err != nil {
+				if err := os.WriteFile(childPath, childRaw, 0o644); err != nil {
 					return err
 				}
 				meta.Manifests = append(meta.Manifests, StoredManifest{
@@ -499,11 +621,19 @@ func cmdExport(args []string) error {
 					}{repo, l.Size}
 				}
 			}
-			idxFile := filepath.Join("manifests", strings.ReplaceAll(digest, ":", "_")+".index.json")
+			idxHex, err := parseSHA256Digest(digest)
+			if err != nil {
+				return err
+			}
+			idxFile := filepath.Join("manifests", "sha256_"+idxHex+".index.json")
+			idxPath, err := safeJoin(tmpDir, idxFile)
+			if err != nil {
+				return err
+			}
 			if err := os.MkdirAll(filepath.Join(tmpDir, "manifests"), 0o755); err != nil {
 				return err
 			}
-			if err := os.WriteFile(filepath.Join(tmpDir, idxFile), raw, 0o644); err != nil {
+			if err := os.WriteFile(idxPath, raw, 0o644); err != nil {
 				return err
 			}
 			meta.Manifests = append(meta.Manifests, StoredManifest{
@@ -516,11 +646,19 @@ func cmdExport(args []string) error {
 		if err := json.Unmarshal(raw, &man); err != nil {
 			return err
 		}
-		manFile := filepath.Join("manifests", strings.ReplaceAll(digest, ":", "_")+".json")
+		manHex, err := parseSHA256Digest(digest)
+		if err != nil {
+			return err
+		}
+		manFile := filepath.Join("manifests", "sha256_"+manHex+".json")
+		manPath, err := safeJoin(tmpDir, manFile)
+		if err != nil {
+			return err
+		}
 		if err := os.MkdirAll(filepath.Join(tmpDir, "manifests"), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(tmpDir, manFile), raw, 0o644); err != nil {
+		if err := os.WriteFile(manPath, raw, 0o644); err != nil {
 			return err
 		}
 		meta.Manifests = append(meta.Manifests, StoredManifest{
@@ -569,8 +707,14 @@ func cmdExport(args []string) error {
 			meta.SkippedBlobs[d] = info.size
 			continue
 		}
-		hexDigest := strings.TrimPrefix(d, "sha256:")
-		dst := filepath.Join(tmpDir, "blobs", "sha256", hexDigest)
+		hexDigest, err := parseSHA256Digest(d)
+		if err != nil {
+			return err
+		}
+		dst, err := safeJoin(tmpDir, filepath.Join("blobs", "sha256", hexDigest))
+		if err != nil {
+			return err
+		}
 		n, err := client.DownloadBlobToFile(info.repo, d, dst)
 		if err != nil {
 			return err
@@ -657,7 +801,11 @@ func cmdImport(args []string) error {
 		if m.IsIndex {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(tmpDir, m.FilePath))
+		manPath, err := safeJoin(tmpDir, m.FilePath)
+		if err != nil {
+			return fmt.Errorf("unsafe manifest path %q: %w", m.FilePath, err)
+		}
+		raw, err := os.ReadFile(manPath)
 		if err != nil {
 			return err
 		}
@@ -680,8 +828,14 @@ func cmdImport(args []string) error {
 	var uploadedCount, mountedCount int
 	var uploadedBytes int64
 	for d, sz := range meta.IncludedBlob {
-		hexDigest := strings.TrimPrefix(d, "sha256:")
-		blobPath := filepath.Join(tmpDir, "blobs", "sha256", hexDigest)
+		hexDigest, err := parseSHA256Digest(d)
+		if err != nil {
+			return fmt.Errorf("invalid included blob digest: %w", err)
+		}
+		blobPath, err := safeJoin(tmpDir, filepath.Join("blobs", "sha256", hexDigest))
+		if err != nil {
+			return err
+		}
 		repos := blobRepos[d]
 		if len(repos) == 0 && meta.BlobRepos[d] != "" {
 			repos = map[string]bool{meta.BlobRepos[d]: true}
@@ -756,7 +910,11 @@ func cmdImport(args []string) error {
 			if m.IsIndex != passIndex {
 				continue
 			}
-			raw, err := os.ReadFile(filepath.Join(tmpDir, m.FilePath))
+			manPath, err := safeJoin(tmpDir, m.FilePath)
+			if err != nil {
+				return fmt.Errorf("unsafe manifest path %q: %w", m.FilePath, err)
+			}
+			raw, err := os.ReadFile(manPath)
 			if err != nil {
 				return err
 			}
@@ -830,6 +988,10 @@ func createTar(srcDir, dstPath string, useGzip bool) error {
 }
 
 func extractTar(srcPath, dstDir string) error {
+	absBase, err := filepath.Abs(dstDir)
+	if err != nil {
+		return err
+	}
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -839,7 +1001,9 @@ func extractTar(srcPath, dstDir string) error {
 	var r io.Reader = f
 	magic := make([]byte, 2)
 	if _, err := io.ReadFull(f, magic); err == nil {
-		f.Seek(0, io.SeekStart)
+		if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+			return seekErr
+		}
 		if magic[0] == 0x1f && magic[1] == 0x8b {
 			gzr, err := gzip.NewReader(f)
 			if err != nil {
@@ -847,6 +1011,10 @@ func extractTar(srcPath, dstDir string) error {
 			}
 			defer gzr.Close()
 			r = gzr
+		}
+	} else {
+		if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+			return seekErr
 		}
 	}
 
@@ -859,15 +1027,23 @@ func extractTar(srcPath, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		cleanRel := filepath.Clean(hdr.Name)
-		if strings.HasPrefix(cleanRel, "..") {
-			return fmt.Errorf("unsafe tar path %q", hdr.Name)
+		target, err := safeJoin(absBase, hdr.Name)
+		if err != nil {
+			return fmt.Errorf("unsafe tar path %q: %w", hdr.Name, err)
 		}
-		target := filepath.Join(dstDir, cleanRel)
-		if hdr.Typeflag == tar.TypeDir {
+		if target == absBase {
+			continue
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
+			continue
+		case tar.TypeSymlink, tar.TypeLink:
+			return fmt.Errorf("unsafe tar link entry %q", hdr.Name)
+		case tar.TypeReg, tar.TypeRegA:
+		default:
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -877,11 +1053,17 @@ func extractTar(srcPath, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
-			return err
+		n, copyErr := io.Copy(out, io.LimitReader(tr, maxTarEntryBytes+1))
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
 		}
-		out.Close()
+		if closeErr != nil {
+			return closeErr
+		}
+		if n > maxTarEntryBytes {
+			return fmt.Errorf("tar entry %q exceeds max size (%d bytes)", hdr.Name, maxTarEntryBytes)
+		}
 	}
 	return nil
 }

@@ -21,7 +21,17 @@ spec:
         prometheus.io/path: "/metrics"
       {{- end }}
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 45 }}
+      {{- if and (not .Values.hardware.hostGpuPassthrough.enabled) .Values.security.hardenedContext }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.security.runAsUser | default 65532 }}
+        runAsGroup: {{ .Values.security.runAsGroup | default 65532 }}
+        fsGroup: {{ .Values.security.fsGroup | default 65532 }}
+        seccompProfile:
+          type: RuntimeDefault
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -53,7 +63,26 @@ spec:
           {{- if .Values.hardware.hostGpuPassthrough.enabled }}
           securityContext:
             privileged: true
+          {{- else if .Values.security.hardenedContext }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: {{ .Values.security.runAsUser | default 65532 }}
+            runAsGroup: {{ .Values.security.runAsGroup | default 65532 }}
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
           {{- end }}
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "16Mi"
+            limits:
+              cpu: "200m"
+              memory: "256Mi"
           volumeMounts:
             - name: jit-cache
               mountPath: /cache
@@ -199,9 +228,14 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: {{ .Values.security.runAsUser | default 65532 }}
+            runAsGroup: {{ .Values.security.runAsGroup | default 65532 }}
             capabilities:
               drop:
                 - ALL
+            seccompProfile:
+              type: RuntimeDefault
           {{- end }}
           resources:
             requests:
@@ -273,6 +307,18 @@ spec:
           {{- if .Values.hardware.hostGpuPassthrough.enabled }}
           securityContext:
             privileged: true
+          {{- else if .Values.security.hardenedContext }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: {{ .Values.security.runAsUser | default 65532 }}
+            runAsGroup: {{ .Values.security.runAsGroup | default 65532 }}
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
           {{- end }}
           resources:
             requests:

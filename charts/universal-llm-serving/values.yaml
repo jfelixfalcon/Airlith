@@ -6,7 +6,9 @@ replicaCount: 1
 engine:
   profile: "vllm-jit"
   image:
-    repository: "airgap-registry:5000/ai/vllm-jit-nvidia"
+    # Default uses the official signed GHCR namespace; override to your internal air-gap registry
+    # (e.g. airgap-registry:5000/ai/...) via values-*.yaml or --set in air-gapped clusters.
+    repository: "ghcr.io/jfelixfalcon/airlith/vllm-jit-nvidia"
     tag: "v0.35.0-r1"
     pullPolicy: IfNotPresent
   port: 8000
@@ -32,8 +34,8 @@ model:
   # Local path inside container where weights live (never downloaded at runtime)
   path: "/models/model"
   servedName: "local-llm"
-  # Storage mode: "existingClaim" | "hostPath" | "pvcTemplate"
-  storageMode: "hostPath"
+  # Storage mode: "pvcTemplate" (production RWO PVC default) | "existingClaim" | "hostPath" (local kind lab)
+  storageMode: "pvcTemplate"
   hostPath: "/models"
   existingClaim: ""
   pvcSize: "20Gi"
@@ -43,8 +45,8 @@ model:
 jitCache:
   enabled: true
   image:
-    repository: "airgap-registry:5000/ai/jit-cache-sync"
-    tag: "v0.1.2"
+    repository: "ghcr.io/jfelixfalcon/airlith/jit-cache-sync"
+    tag: "v0.6.2"
     pullPolicy: IfNotPresent
   registry: "http://airgap-registry:5000"
   repo: "ai-jit-cache"
@@ -76,7 +78,9 @@ resources:
   requests:
     cpu: "500m"
     memory: "1Gi"
-  limits: {}
+  limits:
+    cpu: "8"
+    memory: "16Gi"
 
 probes:
   startupFailureThreshold: 120
@@ -116,9 +120,13 @@ auth:
 security:
   signingKeySecretName: ""
   signingKeySecretKey: "signing-key"
-  # Set true in production clusters using Kubernetes GPU device plugins (without hostGpuPassthrough)
-  # to enforce readOnlyRootFilesystem, allowPrivilegeEscalation=false, and drop ALL capabilities.
-  hardenedContext: false
+  # Enforces Pod Security Standard "restricted" defaults (non-root 65532:65532, readOnlyRootFilesystem,
+  # allowPrivilegeEscalation=false, drop ALL capabilities, RuntimeDefault seccomp) whenever
+  # hardware.hostGpuPassthrough.enabled is false.
+  hardenedContext: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
 
 nodeSelector: {}
 tolerations: []

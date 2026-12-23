@@ -10,6 +10,9 @@
 ARG BASE_IMAGE=localhost:5001/ai/base-nvidia-jit:cu13-torch2.14
 FROM ${BASE_IMAGE}
 
+# Base packs default to non-root (65532:65532); elevate only for build-time pip install
+USER root
+
 ARG VLLM_VERSION=0.35.0
 ARG RELEASE_TAG=v1
 
@@ -75,6 +78,9 @@ RUN printf 'VLLM_VERSION=%s\nRELEASE_TAG=%s\n' "${VLLM_VERSION}" "${RELEASE_TAG}
 RUN mkdir -p /models /cache/vllm /cache/triton /cache/nv /cache/inductor \
     && chmod -R 0777 /cache
 
+USER 65532:65532
 EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8000/health"]
 ENTRYPOINT ["vllm", "serve"]
 CMD ["--help"]

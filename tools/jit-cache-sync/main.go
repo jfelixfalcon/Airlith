@@ -28,6 +28,9 @@ const (
 	ociManifestMediaType = "application/vnd.oci.image.manifest.v1+json"
 	ociEmptyConfigType   = "application/vnd.oci.empty.v1+json"
 	jitCacheLayerType    = "application/vnd.airgap-llm.jit-cache.v1.tar+gzip"
+	maxManifestBytes     = int64(4 << 20)   // 4 MiB max OCI manifest JSON
+	maxCacheFileBytes    = int64(512 << 20) // 512 MiB max per extracted JIT cache file
+	maxCacheTotalBytes   = int64(4 << 30)   // 4 GiB max total extracted JIT cache archive
 )
 
 type Descriptor struct {
@@ -44,7 +47,65 @@ type OCIManifest struct {
 	Annotations   map[string]string `json:"annotations,omitempty"`
 }
 
-var sanitizeRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+var (
+	sanitizeRe     = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	sha256DigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	validRepoRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,254}$`)
+)
+
+func validateDigest(d string) error {
+	if !sha256DigestRe.MatchString(d) {
+		return fmt.Errorf("invalid sha256 digest %q", d)
+	}
+	return nil
+}
+
+func validateRepo(repo string) error {
+	if !validRepoRe.MatchString(repo) || strings.Contains(repo, "..") {
+		return fmt.Errorf("invalid repository name %q", repo)
+	}
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL %q: %w", raw, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("URL %q must use http or https with a non-empty host", raw)
+	}
+	return nil
+}
+
+func safeJoin(baseDir, relPath string) (string, error) {
+	if relPath == "" || strings.ContainsRune(relPath, 0) {
+		return "", fmt.Errorf("invalid empty or NUL path %q", relPath)
+	}
+	if filepath.IsAbs(relPath) || strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, `\`) {
+		return "", fmt.Errorf("absolute path not allowed: %q", relPath)
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absBase, relPath))
+	if err != nil {
+		return "", err
+	}
+	prefix := absBase + string(os.PathSeparator)
+	if absTarget != absBase && !strings.HasPrefix(absTarget, prefix) {
+		return "", fmt.Errorf("path escapes destination directory: %q", relPath)
+	}
+	return absTarget, nil
+}
+
+func shortDigest(d string) string {
+	if len(d) > 19 {
+		return d[:19]
+	}
+	return d
+}
 
 func sanitizeTagPart(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
@@ -118,23 +179,39 @@ func detectHardwareSignature() string {
 }
 
 func resolveURL(base, loc string) (string, error) {
-	if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
-		return loc, nil
-	}
 	b, err := url.Parse(base)
 	if err != nil {
 		return "", err
+	}
+	if (b.Scheme != "http" && b.Scheme != "https") || b.Host == "" {
+		return "", fmt.Errorf("invalid registry base URL %q", base)
 	}
 	r, err := url.Parse(loc)
 	if err != nil {
 		return "", err
 	}
-	return b.ResolveReference(r).String(), nil
+	resolved := b.ResolveReference(r)
+	if resolved.Scheme != "http" && resolved.Scheme != "https" {
+		return "", fmt.Errorf("unsupported upload location scheme %q", resolved.Scheme)
+	}
+	if !strings.EqualFold(resolved.Host, b.Host) {
+		return "", fmt.Errorf("upload location host %q does not match registry host %q", resolved.Host, b.Host)
+	}
+	return resolved.String(), nil
 }
 
 func uploadBlob(client *http.Client, baseURL, repo, digest string, data []byte) error {
+	if err := validateRepo(repo); err != nil {
+		return err
+	}
+	if err := validateDigest(digest); err != nil {
+		return err
+	}
 	headURL := fmt.Sprintf("%s/v2/%s/blobs/%s", baseURL, repo, digest)
-	req, _ := http.NewRequest("HEAD", headURL, nil)
+	req, err := http.NewRequest("HEAD", headURL, nil)
+	if err != nil {
+		return err
+	}
 	if resp, err := client.Do(req); err == nil {
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
@@ -143,7 +220,10 @@ func uploadBlob(client *http.Client, baseURL, repo, digest string, data []byte) 
 	}
 
 	initURL := fmt.Sprintf("%s/v2/%s/blobs/uploads/", baseURL, repo)
-	postReq, _ := http.NewRequest("POST", initURL, nil)
+	postReq, err := http.NewRequest("POST", initURL, nil)
+	if err != nil {
+		return err
+	}
 	resp, err := client.Do(postReq)
 	if err != nil {
 		return err
@@ -162,7 +242,10 @@ func uploadBlob(client *http.Client, baseURL, repo, digest string, data []byte) 
 		sep = "&"
 	}
 	putURL := fmt.Sprintf("%s%sdigest=%s", u, sep, url.QueryEscape(digest))
-	putReq, _ := http.NewRequest("PUT", putURL, bytes.NewReader(data))
+	putReq, err := http.NewRequest("PUT", putURL, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
 	putReq.ContentLength = int64(len(data))
 	putReq.Header.Set("Content-Type", "application/octet-stream")
 	putResp, err := client.Do(putReq)
@@ -246,6 +329,13 @@ func packDirTarGz(dir string) ([]byte, int, error) {
 }
 
 func extractTarGz(r io.Reader, dstDir string) (int, error) {
+	absBase, err := filepath.Abs(dstDir)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(absBase, 0o755); err != nil {
+		return 0, err
+	}
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return 0, err
@@ -253,6 +343,7 @@ func extractTarGz(r io.Reader, dstDir string) (int, error) {
 	defer gzr.Close()
 	tr := tar.NewReader(gzr)
 	count := 0
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -261,32 +352,58 @@ func extractTarGz(r io.Reader, dstDir string) (int, error) {
 		if err != nil {
 			return count, err
 		}
-		clean := filepath.Clean(hdr.Name)
-		if strings.HasPrefix(clean, "..") {
+		target, err := safeJoin(absBase, hdr.Name)
+		if err != nil {
+			return count, err
+		}
+		if target == absBase {
 			continue
 		}
-		target := filepath.Join(dstDir, clean)
-		if hdr.Typeflag == tar.TypeDir {
+		switch hdr.Typeflag {
+		case tar.TypeDir:
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return count, err
 			}
+			continue
+		case tar.TypeSymlink, tar.TypeLink:
+			return count, fmt.Errorf("unsafe tar link entry %q", hdr.Name)
+		case tar.TypeReg, tar.TypeRegA:
+		default:
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return count, err
 		}
-		tmp := target + ".tmp"
-		out, err := os.Create(tmp)
+		out, err := os.CreateTemp(absBase, ".jit-extract-*.tmp")
 		if err != nil {
 			return count, err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
+		tmp := out.Name()
+		n, copyErr := io.Copy(out, io.LimitReader(tr, maxCacheFileBytes+1))
+		closeErr := out.Close()
+		if copyErr != nil {
+			os.Remove(tmp)
+			return count, copyErr
+		}
+		if closeErr != nil {
+			os.Remove(tmp)
+			return count, closeErr
+		}
+		if n > maxCacheFileBytes {
+			os.Remove(tmp)
+			return count, fmt.Errorf("tar entry %q exceeds max size (%d bytes)", hdr.Name, maxCacheFileBytes)
+		}
+		totalBytes += n
+		if totalBytes > maxCacheTotalBytes {
+			os.Remove(tmp)
+			return count, fmt.Errorf("extracted archive exceeds max size (%d bytes)", maxCacheTotalBytes)
+		}
+		if err := os.Chmod(tmp, 0o644); err != nil {
 			os.Remove(tmp)
 			return count, err
 		}
-		out.Close()
 		if err := os.Rename(tmp, target); err != nil {
+			os.Remove(tmp)
 			return count, err
 		}
 		count++
@@ -332,10 +449,19 @@ func cmdPull(args []string) error {
 		return nil
 	}
 
+	if err := validateRepo(*repo); err != nil {
+		return err
+	}
 	baseURL := normalizeRegistry(*reg)
+	if err := validateHTTPURL(baseURL); err != nil {
+		return err
+	}
 	client := &http.Client{Timeout: 5 * time.Minute}
 	manURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, *repo, tag)
-	req, _ := http.NewRequest("GET", manURL, nil)
+	req, err := http.NewRequest("GET", manURL, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Accept", ociManifestMediaType)
 
 	resp, err := client.Do(req)
@@ -356,12 +482,15 @@ func cmdPull(args []string) error {
 	}
 
 	var man OCIManifest
-	if err := json.NewDecoder(resp.Body).Decode(&man); err != nil || len(man.Layers) == 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&man); err != nil || len(man.Layers) == 0 {
 		fmt.Printf("[jit-cache-sync] WARN invalid manifest; proceeding with cold start\n")
 		return nil
 	}
 
 	layer := man.Layers[0]
+	if err := validateDigest(layer.Digest); err != nil {
+		return fmt.Errorf("invalid layer digest in manifest: %w", err)
+	}
 	blobURL := fmt.Sprintf("%s/v2/%s/blobs/%s", baseURL, *repo, layer.Digest)
 	start := time.Now()
 	bResp, err := client.Get(blobURL)
@@ -373,7 +502,35 @@ func cmdPull(args []string) error {
 		return fmt.Errorf("download cache blob returned %d", bResp.StatusCode)
 	}
 
-	files, err := extractTarGz(bResp.Body, *cacheDir)
+	tmpBlob, err := os.CreateTemp(*cacheDir, ".jit-pull-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp blob file: %w", err)
+	}
+	tmpBlobPath := tmpBlob.Name()
+	defer os.Remove(tmpBlobPath)
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmpBlob, hasher), io.LimitReader(bResp.Body, maxCacheTotalBytes+1))
+	if err != nil {
+		tmpBlob.Close()
+		return fmt.Errorf("read cache blob: %w", err)
+	}
+	if n > maxCacheTotalBytes {
+		tmpBlob.Close()
+		return fmt.Errorf("cache blob exceeds max size (%d bytes)", maxCacheTotalBytes)
+	}
+	gotDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+	if gotDigest != layer.Digest {
+		tmpBlob.Close()
+		return fmt.Errorf("cache blob digest mismatch: expected %s, got %s", layer.Digest, gotDigest)
+	}
+	if _, err := tmpBlob.Seek(0, io.SeekStart); err != nil {
+		tmpBlob.Close()
+		return fmt.Errorf("rewind temp cache blob: %w", err)
+	}
+
+	files, err := extractTarGz(tmpBlob, *cacheDir)
+	tmpBlob.Close()
 	if err != nil {
 		return fmt.Errorf("extract cache archive: %w", err)
 	}
@@ -404,9 +561,19 @@ func cmdPush(args []string) error {
 	if *reg == "" {
 		return errors.New("--registry is required")
 	}
+	if err := validateRepo(*repo); err != nil {
+		return err
+	}
+	baseURL := normalizeRegistry(*reg)
+	if err := validateHTTPURL(baseURL); err != nil {
+		return err
+	}
 	client := &http.Client{Timeout: 5 * time.Minute}
 
 	if *healthURL != "" {
+		if err := validateHTTPURL(*healthURL); err != nil {
+			return fmt.Errorf("invalid --health-url: %w", err)
+		}
 		fmt.Printf("[jit-cache-sync] Waiting for engine readiness at %s (timeout=%ds)...\n", *healthURL, *waitSec)
 		deadline := time.Now().Add(time.Duration(*waitSec) * time.Second)
 		ready := false
@@ -430,11 +597,13 @@ func cmdPush(args []string) error {
 
 	hwSig := detectHardwareSignature()
 	tag := sanitizeTagPart(*engineTag) + "-" + hwSig
-	baseURL := normalizeRegistry(*reg)
 
 	if !*force {
 		manURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, *repo, tag)
-		req, _ := http.NewRequest("HEAD", manURL, nil)
+		req, err := http.NewRequest("HEAD", manURL, nil)
+		if err != nil {
+			return err
+		}
 		req.Header.Set("Accept", ociManifestMediaType)
 		if resp, err := client.Do(req); err == nil {
 			resp.Body.Close()
@@ -494,9 +663,15 @@ func cmdPush(args []string) error {
 			"org.airgap-llm.created-at":    time.Now().UTC().Format(time.RFC3339),
 		},
 	}
-	manBytes, _ := json.MarshalIndent(manifest, "", "  ")
+	manBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
 	putURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, *repo, tag)
-	putReq, _ := http.NewRequest("PUT", putURL, bytes.NewReader(manBytes))
+	putReq, err := http.NewRequest("PUT", putURL, bytes.NewReader(manBytes))
+	if err != nil {
+		return err
+	}
 	putReq.Header.Set("Content-Type", ociManifestMediaType)
 	putResp, err := client.Do(putReq)
 	if err != nil {
@@ -510,7 +685,7 @@ func cmdPush(args []string) error {
 
 	_ = os.WriteFile(filepath.Join(*cacheDir, ".jit-cache-key"), []byte(tag+"\n"), 0o644)
 	fmt.Printf("[jit-cache-sync] PUBLISHED %d files (%d bytes, %s) -> %s/%s:%s\n",
-		fileCount, len(blob), layerDigest[:19], baseURL, *repo, tag)
+		fileCount, len(blob), shortDigest(layerDigest), baseURL, *repo, tag)
 
 	if *keepAlive {
 		waitForSignal()

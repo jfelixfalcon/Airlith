@@ -3,8 +3,17 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
+
+IMAGE_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$")
+
+
+def validate_image_ref(image: str) -> str:
+    if not IMAGE_REF_RE.match(image) or ".." in image:
+        raise ValueError(f"Invalid container image reference: {image!r}")
+    return image
 
 
 def run(cmd: list[str], check: bool = True) -> str:
@@ -24,7 +33,8 @@ def human_bytes(n: int) -> str:
 
 
 def audit_image(image: str, max_uncompressed_mb: float | None, inspect_fs: bool) -> dict:
-    inspect_raw = run(["docker", "image", "inspect", image])
+    image = validate_image_ref(image)
+    inspect_raw = run(["docker", "image", "inspect", "--", image])
     info = json.loads(inspect_raw)[0]
     uncompressed = int(info.get("Size", 0))
     layers = info.get("RootFS", {}).get("Layers", [])
