@@ -6,7 +6,9 @@ replicaCount: 1
 engine:
   profile: "vllm-jit"
   image:
-    repository: "airgap-registry:5000/ai/vllm-jit-nvidia"
+    # Default uses the official signed GHCR namespace; override to your internal air-gap registry
+    # (e.g. airgap-registry:5000/ai/...) via values-*.yaml or --set in air-gapped clusters.
+    repository: "ghcr.io/jfelixfalcon/airlith/vllm-jit-nvidia"
     tag: "v0.35.0-r1"
     pullPolicy: IfNotPresent
   port: 8000
@@ -43,8 +45,8 @@ model:
 jitCache:
   enabled: true
   image:
-    repository: "airgap-registry:5000/ai/jit-cache-sync"
-    tag: "v0.1.2"
+    repository: "ghcr.io/jfelixfalcon/airlith/jit-cache-sync"
+    tag: "v0.6.2"
     pullPolicy: IfNotPresent
   registry: "http://airgap-registry:5000"
   repo: "ai-jit-cache"
@@ -76,7 +78,9 @@ resources:
   requests:
     cpu: "500m"
     memory: "1Gi"
-  limits: {}
+  limits:
+    cpu: "8"
+    memory: "16Gi"
 
 probes:
   startupFailureThreshold: 120

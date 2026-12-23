@@ -18,9 +18,28 @@ use backend::{QuantMode, MAX_BATCH_SIZE};
 use engine::LoadOptions;
 use server::ServerConfig;
 use std::env;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+fn run_healthcheck(port: u16) -> ! {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let ok = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .and_then(|mut s| {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            s.write_all(b"GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf)?;
+            let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+            Ok(head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200"))
+        })
+        .unwrap_or(false);
+    std::process::exit(if ok { 0 } else { 1 });
+}
 
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -176,6 +195,9 @@ fn main() {
             }
             "--no-weight-cache" => {
                 weight_cache_enabled = false;
+            }
+            "--healthcheck" => {
+                run_healthcheck(port);
             }
             "--dump-spv" => {
                 if i + 1 < args.len() {

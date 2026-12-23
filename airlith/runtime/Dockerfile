@@ -67,5 +67,7 @@ ENV LD_LIBRARY_PATH=/host-nvidia-libs:/lib/x86_64-linux-gnu:/lib/aarch64-linux-g
     CUDA_CACHE_MAXSIZE=2147483648
 USER 65532:65532
 EXPOSE 8090
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["/airlith-server", "--healthcheck"]
 ENTRYPOINT ["/airlith-server"]
 CMD ["--host", "0.0.0.0", "--port", "8090"]

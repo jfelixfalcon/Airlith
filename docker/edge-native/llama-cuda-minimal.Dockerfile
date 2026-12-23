@@ -79,5 +79,7 @@ RUN (! ldd /app/llama-server /app/lib/libggml-cuda.so | grep "not found" | grep 
 
 USER 65532:65532
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
 ENTRYPOINT ["/app/llama-server"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]

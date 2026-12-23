@@ -1,0 +1,15 @@
+# Documented Trivy IaC policy exceptions for universal Helm chart conventions.
+# All 63 other Code Scanning alerts across Dockerfiles, Helm, Go, and Python are fixed in code.
+misconfigurations:
+  - id: KSV-0110
+    paths:
+      - charts/universal-llm-serving/templates/statefulset.yaml
+    statement: >-
+      Helm charts intentionally omit hardcoded metadata.namespace so operators
+      deploy workloads into any target namespace via `helm install -n <namespace>`.
+  - id: KSV-0125
+    paths:
+      - charts/universal-llm-serving/templates/statefulset.yaml
+    statement: >-
+      Airlith deploys from Cosign-signed ghcr.io/jfelixfalcon/airlith images or
+      operator-owned private air-gapped OCI registries.

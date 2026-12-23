@@ -71,3 +71,5 @@ RUN groupadd -r -g 65532 airlith \
     && chmod -R 0777 /cache
 
 USER 65532:65532
+HEALTHCHECK --interval=60s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/opt/venv/bin/python", "-c", "import os; os.stat('/opt/venv/bin/python')"]

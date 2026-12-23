@@ -14,4 +14,6 @@ LABEL org.opencontainers.image.title="jit-cache-sync" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=builder /out/jit-cache-sync /jit-cache-sync
 USER 65532:65532
+HEALTHCHECK --interval=60s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/jit-cache-sync", "detect"]
 ENTRYPOINT ["/jit-cache-sync"]
