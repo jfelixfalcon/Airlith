@@ -122,28 +122,32 @@ python3 airlith/exporter/export_graph.py --model-dir /path/to/gemma-4-E2B-it --s
 # 2. Run Google Gemma 4 E2B-it on ANY NVIDIA, AMD Radeon, or Intel GPU (ZERO CUDA/ROCm/oneAPI SDKs!):
 docker run --rm --device /dev/dri -p 8090:8090 \
   -v /path/to/models:/models:ro -v /path/to/cache:/cache \
-  ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:v0.6.0-universal \
+  ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:v0.6.2-universal \
   --model /models/gemma-4-E2B-it --served-model-name gemma-4-e2b-it --cache-dir /cache \
   --backend auto --quant int4 --max-batch-size 16 --max-model-len 2048 --api-key my-secret
 
-# 3. Run the automated v0.6.0 Production CI Verification Suite (11 checks: probes, /metrics, auth, sampling, JSON FSM, tools, Radix cache!):
+# 3. Run the automated v0.6 Production CI Verification Suite (11 checks: probes, /metrics, auth, sampling, JSON FSM, tools, Radix cache!):
 python3 tools/audit/test_airlith_suite.py --base-url http://127.0.0.1:8090 --model gemma-4-e2b-it --api-key my-secret --expect-auth
 
-# 4. Deploy into any air-gapped Kubernetes cluster via OCI Helm Chart (with PDB, ServiceMonitor & hardened securityContext):
+# 4. Deploy into any Kubernetes cluster via OCI Helm Chart (Pod Security Standard "restricted" enabled by default!):
 helm upgrade --install airlith-gemma4 oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving \
-  --version 0.6.0 \
+  --version 0.6.2 \
+  -n airlith --create-namespace \
   -f charts/universal-llm-serving/values-airlith-gemma4.yaml \
-  --set pdb.enabled=true --set metrics.serviceMonitor.enabled=true \
-  --set auth.apiKeySecretName=airlith-api-key --set security.hardenedContext=true
+  --set pdb.enabled=true
+# Optional production add-ons (when Prometheus Operator & Secrets exist) / internal air-gap registry override:
+#   --set metrics.serviceMonitor.enabled=true --set auth.apiKeySecretName=airlith-api-key \
+#   --set engine.image.repository=airgap-registry:5000/ai/airlith-zero-sdk \
+#   --set jitCache.image.repository=airgap-registry:5000/ai/jit-cache-sync
 
 # 5. Inspect the running local air-gap kind lab (all 4 Option 1 + Option 2 deployments live!):
 kubectl --context kind-airgap-llm-lab get pods,pvc,svc -o wide
 
 # 6. Air-gap OCI delta export/import between registries (:5001 -> :5002):
 ./bin/airgap-sync export -registry http://localhost:5001 \
-  -images ai/airlith-zero-sdk:v0.6.0,ai/airlith-zero-sdk:v0.6.0-universal \
-  -ledger .lab-bundles/synced-digests.json -update-ledger -out .lab-bundles/airlith-v060-delta.tar.zst
-./bin/airgap-sync import -registry http://localhost:5002 -in .lab-bundles/airlith-v060-delta.tar.zst
+  -images ai/airlith-zero-sdk:v0.6.2,ai/airlith-zero-sdk:v0.6.2-universal \
+  -ledger .lab-bundles/synced-digests.json -update-ledger -out .lab-bundles/airlith-v062-delta.tar.zst
+./bin/airgap-sync import -registry http://localhost:5002 -in .lab-bundles/airlith-v062-delta.tar.zst
 ```
 
 ---
