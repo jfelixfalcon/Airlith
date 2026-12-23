@@ -1248,6 +1248,40 @@ pub fn spawn_scheduler(
     }
 }
 
+/// Left-truncate oversized prompts while keeping BOS (when present) + the most recent
+/// user message / assistant turn marker, and reserving generation headroom so answers
+/// never collapse to 1 empty token on long conversations.
+pub(crate) fn truncate_prompt_preserving_tail(
+    ids: &mut Vec<u32>,
+    max_seq_len: usize,
+    requested_max_tokens: usize,
+    add_bos: bool,
+    bos_id: u32,
+) -> bool {
+    if max_seq_len <= 1 {
+        ids.truncate(1);
+        return false;
+    }
+    let min_reply = requested_max_tokens
+        .max(1)
+        .min((max_seq_len / 4).max(16))
+        .min(max_seq_len.saturating_sub(1));
+    let max_prompt = max_seq_len.saturating_sub(min_reply).max(1);
+    if ids.len() <= max_prompt {
+        return false;
+    }
+    let keep_bos = add_bos && ids.first() == Some(&bos_id) && max_prompt > 1;
+    let tail_len = if keep_bos { max_prompt - 1 } else { max_prompt };
+    let start = ids.len() - tail_len;
+    let mut trimmed = Vec::with_capacity(max_prompt);
+    if keep_bos {
+        trimmed.push(bos_id);
+    }
+    trimmed.extend_from_slice(&ids[start..]);
+    *ids = trimmed;
+    true
+}
+
 fn try_admit_request(
     engine: &AirlithEngine,
     req: InferRequest,
@@ -1257,7 +1291,6 @@ fn try_admit_request(
     bt_dirty: &mut bool,
     metrics: &PrometheusMetrics,
 ) -> Result<ActiveSeq, (Option<InferRequest>, String)> {
-    let max_ctx = engine.max_seq_len.saturating_sub(1);
     let toks = &engine.cartridge.tokens;
 
     let (mut init_ids, json_fsm) = if let Some(raw) = &req.raw_prompt {
@@ -1302,7 +1335,21 @@ fn try_admit_request(
         (ids, None)
     };
 
-    init_ids.truncate(max_ctx);
+    let orig_len = init_ids.len();
+    if truncate_prompt_preserving_tail(
+        &mut init_ids,
+        engine.max_seq_len,
+        req.max_tokens,
+        toks.add_bos,
+        toks.bos_id,
+    ) {
+        eprintln!(
+            "[airlith] Left-truncated oversized prompt from {} -> {} tokens (max_seq_len={}, preserving latest turn + reply headroom)",
+            orig_len,
+            init_ids.len(),
+            engine.max_seq_len
+        );
+    }
     let prompt_tokens = init_ids.len();
     if prompt_tokens == 0 {
         let _ = req.resp_tx.send(StreamEvent::Error("Empty prompt".into()));

@@ -253,7 +253,8 @@ fn main() {
     }
 
     eprintln!(
-        "[airlith] Starting Airlith v0.6.0 Production Multi-Vendor Zero-SDK Engine (backend={}, quant={}, kv=bf16, max_batch={}, prefix_cache={}, weight_cache={}, model={}, max_len={})",
+        "[airlith] Starting Airlith v{} Production Multi-Vendor Zero-SDK Engine (backend={}, quant={}, kv=bf16, max_batch={}, prefix_cache={}, weight_cache={}, model={}, max_len={})",
+        env!("CARGO_PKG_VERSION"),
         backend_pref,
         quant_mode.as_str(),
         max_batch_size,
