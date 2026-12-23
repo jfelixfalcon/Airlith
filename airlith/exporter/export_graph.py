@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-TESSERA v0.5.0 Universal Connected-Side Model Cartridge Exporter (`tessera.tgraph.v2`)
+Airlith v0.6.0 Universal Connected-Side Model Cartridge Exporter (`airlith.graph.v2`)
 
 Reads ANY HuggingFace Transformer checkpoint (config.json + single or multi-shard *.safetensors)
-and emits a declarative, hardware-agnostic, non-Turing-complete `architecture.tgraph` bytecode
-specification using TESSERA's universal Tile-IR opset.
+and emits a declarative, hardware-agnostic, non-Turing-complete `architecture.airgraph` bytecode
+specification using Airlith's universal Tile-IR opset.
 
 Supported open-source model families (zero runtime code changes per model!):
   - Llama 2 / 3 / 3.1 / 3.2 / 3.3, SmolLM, Yi, DeepSeek-V2/V3
@@ -16,7 +16,7 @@ Supported open-source model families (zero runtime code changes per model!):
     proportional p-RoPE, cross-layer KV sharing, double-wide MLP, weightless V-norm,
     k_eq_v, Per-Layer Embeddings, layer_scalar, GeGLU, parallel MoE + dense MLP!)
 
-Inside the air-gap, the <7 MB TESSERA runtime executes `.tgraph` directly on
+Inside the air-gap, the <7 MB Airlith runtime executes `.airgraph` directly on
 NVIDIA / AMD / Intel GPUs without Python, PyTorch, transformers, or --trust-remote-code.
 """
 
@@ -938,7 +938,7 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
     )
 
     cartridge = {
-        "schema": "tessera.tgraph.v2",
+        "schema": "airlith.graph.v2",
         "model_type": model_type,
         "architectures": root_cfg.get("architectures", []),
         "weights_file": weights_file,
@@ -976,10 +976,10 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
 
     raw = json.dumps(cartridge, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()
-    ops_sha = compute_canonical_ops_sha256("tessera.tgraph.v2", model_type, weights_file, ops)
+    ops_sha = compute_canonical_ops_sha256("airlith.graph.v2", model_type, weights_file, ops)
     cartridge["graph_sha256"] = digest
     cartridge["ops_sha256"] = ops_sha
-    sign_key = signing_key or os.environ.get("TESSERA_SIGNING_KEY")
+    sign_key = signing_key or os.environ.get("Airlith_SIGNING_KEY")
     if sign_key:
         sig = hmac.new(sign_key.encode("utf-8"), ops_sha.encode("utf-8"), hashlib.sha256).hexdigest()
         cartridge["signature_hmac_sha256"] = sig
@@ -988,7 +988,7 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
     with open(out_path, "wb") as f:
         f.write(final_raw)
 
-    print(f"Exported TESSERA v2 Executable Model Cartridge: {out_path}")
+    print(f"Exported Airlith v2 Executable Model Cartridge: {out_path}")
     print(f"  Model:        {model_type} ({root_cfg.get('architectures')})")
     print(f"  Template:     {template} (add_bos={add_bos}, bos={bos_id}, stops={stop_ids})")
     print(f"  Head Dims:    {sorted(unique_head_dims_set)} | KV Pools: {len(kv_layers)}/{num_layers} layers | PLE={has_ple} | MoE={enable_moe}")
@@ -998,12 +998,12 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Export any HuggingFace checkpoint into a TESSERA .tgraph v2 cartridge.")
+    p = argparse.ArgumentParser(description="Export any HuggingFace checkpoint into a Airlith .airgraph v2 cartridge.")
     p.add_argument("--model-dir", required=True)
     p.add_argument("--out", default=None)
     p.add_argument("--signing-key", default=None, help="Optional HMAC-SHA256 signing key for air-gap cartridge verification")
     args = p.parse_args()
-    out = args.out or os.path.join(args.model_dir, "architecture.tgraph")
+    out = args.out or os.path.join(args.model_dir, "architecture.airgraph")
     export_cartridge(args.model_dir, out, args.signing_key)
 
 

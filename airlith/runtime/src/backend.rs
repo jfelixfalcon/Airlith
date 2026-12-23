@@ -1,4 +1,4 @@
-//! Clean hardware-agnostic GPU backend abstraction for TESSERA v0.5.0.
+//! Clean hardware-agnostic GPU backend abstraction for Airlith v0.6.0.
 //!
 //! Universal Model Architecture Support:
 //!   - Supports BF16 + On-the-Fly Group-32 INT4 (`Q4_G32`) weights

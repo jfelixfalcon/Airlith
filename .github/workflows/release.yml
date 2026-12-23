@@ -19,7 +19,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_PREFIX: ghcr.io/jfelixfalcon/tessera
+  IMAGE_PREFIX: ghcr.io/jfelixfalcon/airlith
 
 jobs:
   resolve-tag:
@@ -67,7 +67,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tessera/runtime
+          workspaces: airlith/runtime
 
       - name: Install ARM64 cross-linker & spirv-tools
         run: |
@@ -85,19 +85,19 @@ jobs:
         with:
           version: "v3.17.3"
 
-      - name: Build TESSERA server binaries (linux/amd64 + linux/arm64 DGX Spark)
-        working-directory: tessera/runtime
+      - name: Build Airlith server binaries (linux/amd64 + linux/arm64 DGX Spark)
+        working-directory: airlith/runtime
         run: |
           cargo build --release --target x86_64-unknown-linux-gnu
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --target aarch64-unknown-linux-gnu
-          ls -lh target/x86_64-unknown-linux-gnu/release/tessera-server \
-                 target/aarch64-unknown-linux-gnu/release/tessera-server
+          ls -lh target/x86_64-unknown-linux-gnu/release/airlith-server \
+                 target/aarch64-unknown-linux-gnu/release/airlith-server
 
       - name: Synthesize & validate 100% of SPIR-V 1.3 shaders
         run: |
           mkdir -p /tmp/release-spv
-          ./tessera/runtime/target/x86_64-unknown-linux-gnu/release/tessera-server --dump-spv /tmp/release-spv
+          ./airlith/runtime/target/x86_64-unknown-linux-gnu/release/airlith-server --dump-spv /tmp/release-spv
           for f in /tmp/release-spv/*.spv; do
             spirv-val --target-env vulkan1.2 "$f"
           done
@@ -109,15 +109,15 @@ jobs:
         run: |
           mkdir -p dist
 
-          # 1. TESSERA Rust Engine Tarballs (amd64 & arm64)
+          # 1. Airlith Rust Engine Tarballs (amd64 & arm64)
           for pair in "amd64:x86_64-unknown-linux-gnu" "arm64:aarch64-unknown-linux-gnu"; do
             arch="${pair%%:*}"
             triple="${pair##*:}"
-            stage="/tmp/stage-tessera-$arch"
+            stage="/tmp/stage-airlith-$arch"
             rm -rf "$stage" && mkdir -p "$stage"
-            cp "tessera/runtime/target/$triple/release/tessera-server" "$stage/"
+            cp "airlith/runtime/target/$triple/release/airlith-server" "$stage/"
             cp LICENSE NOTICE README.md "$stage/"
-            tar -czf "dist/tessera-server-${TAG}-linux-${arch}.tar.gz" -C "$stage" .
+            tar -czf "dist/airlith-server-${TAG}-linux-${arch}.tar.gz" -C "$stage" .
           done
 
           # 2. Go Air-Gap CLIs (linux/darwin × amd64/arm64)
@@ -144,12 +144,12 @@ jobs:
           # 3. Connected-Side Cartridge Exporter & Verification Toolkit
           stage="/tmp/stage-toolkit"
           rm -rf "$stage" && mkdir -p "$stage"
-          cp tessera/exporter/export_tgraph.py tools/audit/test_tessera_suite.py \
+          cp airlith/exporter/export_graph.py tools/audit/test_airlith_suite.py \
              tools/audit/bench_openai.py tools/audit/audit_image.py LICENSE NOTICE "$stage/"
-          tar -czf "dist/tessera-toolkit-${TAG}.tar.gz" -C "$stage" .
+          tar -czf "dist/airlith-toolkit-${TAG}.tar.gz" -C "$stage" .
 
           # 4. Validated SPIR-V 1.3 Shader Bundle (audit artifact)
-          tar -czf "dist/tessera-spirv-shaders-${TAG}.tar.gz" -C /tmp/release-spv .
+          tar -czf "dist/airlith-spirv-shaders-${TAG}.tar.gz" -C /tmp/release-spv .
 
           # 5. Packaged Universal Helm Chart
           helm package charts/universal-llm-serving \
@@ -193,17 +193,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: tessera-slim
-            image: tessera-zero-sdk
-            context: tessera/runtime
-            dockerfile: tessera/runtime/Dockerfile
+          - name: airlith-slim
+            image: airlith-zero-sdk
+            context: airlith/runtime
+            dockerfile: airlith/runtime/Dockerfile
             platforms: linux/amd64,linux/arm64
             tag_suffix: ""
             floating_tag: latest
-          - name: tessera-universal
-            image: tessera-zero-sdk
-            context: tessera/runtime
-            dockerfile: tessera/runtime/Dockerfile.universal
+          - name: airlith-universal
+            image: airlith-zero-sdk
+            context: airlith/runtime
+            dockerfile: airlith/runtime/Dockerfile.universal
             platforms: linux/amd64,linux/arm64
             tag_suffix: "-universal"
             floating_tag: universal
@@ -250,7 +250,7 @@ jobs:
           labels: |
             org.opencontainers.image.title=${{ matrix.image }}
             org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
-            org.opencontainers.image.source=https://github.com/jfelixfalcon/TESSERA
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=release-${{ matrix.name }}
@@ -304,7 +304,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.resolve-tag.outputs.tag }}
-          name: "TESSERA ${{ needs.resolve-tag.outputs.tag }}"
+          name: "Airlith ${{ needs.resolve-tag.outputs.tag }}"
           generate_release_notes: true
           files: |
             dist/*.tar.gz
@@ -312,16 +312,16 @@ jobs:
             dist/sbom-spdx.json
             dist/SHA256SUMS.txt
           body: |
-            ## TESSERA ${{ needs.resolve-tag.outputs.tag }} — Production Air-Gapped Multi-Vendor Zero-SDK LLM Serving
+            ## Airlith ${{ needs.resolve-tag.outputs.tag }} — Production Air-Gapped Multi-Vendor Zero-SDK LLM Serving
 
             ### Container Images (Multi-Arch `linux/amd64` + `linux/arm64` DGX Spark, Cosign-Signed + SPDX SBOM)
 
             | Artifact | Image Reference |
             | :--- | :--- |
-            | **TESSERA Universal** *(NVIDIA PTX + AMD RADV + Intel ANV)* | `ghcr.io/jfelixfalcon/tessera/tessera-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal` |
-            | **TESSERA Slim** *(`FROM scratch`, ~7.4 MB)* | `ghcr.io/jfelixfalcon/tessera/tessera-zero-sdk:${{ needs.resolve-tag.outputs.tag }}` |
-            | **Zero-RWX OCI JIT Cache Sync** *(`FROM scratch`)* | `ghcr.io/jfelixfalcon/tessera/jit-cache-sync:${{ needs.resolve-tag.outputs.tag }}` |
-            | **Universal Kubernetes Helm Chart (OCI)** | `oci://ghcr.io/jfelixfalcon/tessera/charts/universal-llm-serving:${{ needs.resolve-tag.outputs.version }}` |
+            | **Airlith Universal** *(NVIDIA PTX + AMD RADV + Intel ANV)* | `ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal` |
+            | **Airlith Slim** *(`FROM scratch`, ~7.4 MB)* | `ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}` |
+            | **Zero-RWX OCI JIT Cache Sync** *(`FROM scratch`)* | `ghcr.io/jfelixfalcon/airlith/jit-cache-sync:${{ needs.resolve-tag.outputs.tag }}` |
+            | **Universal Kubernetes Helm Chart (OCI)** | `oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving:${{ needs.resolve-tag.outputs.version }}` |
 
             ### Verify Checksums & Signatures
 
@@ -331,9 +331,9 @@ jobs:
 
             # Verify keyless Sigstore Cosign signature on container image
             cosign verify \
-              --certificate-identity-regexp "^https://github.com/jfelixfalcon/TESSERA/" \
+              --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-              ghcr.io/jfelixfalcon/tessera/tessera-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal
+              ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal
             ```
 
-            See [CHANGELOG.md](https://github.com/jfelixfalcon/TESSERA/blob/main/CHANGELOG.md) for complete release notes and verified multi-vendor benchmark metrics.
+            See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for complete release notes and verified multi-vendor benchmark metrics.

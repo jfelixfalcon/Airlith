@@ -107,7 +107,7 @@ autoscaling:
   maxReplicas: 4
   targetCPUUtilizationPercentage: 80
 
-# Optional Bearer API Key authentication (mounted from Kubernetes Secret into TESSERA_API_KEY)
+# Optional Bearer API Key authentication (mounted from Kubernetes Secret into AIRLITH_API_KEY)
 auth:
   apiKeySecretName: ""
   apiKeySecretKey: "api-key"

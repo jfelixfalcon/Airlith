@@ -304,7 +304,7 @@ impl VulkanBackend {
             let get_proc: PfnVkGetInstanceProcAddr = std::mem::transmute_copy(&get_proc_raw);
 
             let vkCreateInstance: PfnVkCreateInstance = vk_sym(get_proc, ptr::null_mut(), "vkCreateInstance")?;
-            let app_name = CString::new("tessera").unwrap();
+            let app_name = CString::new("airlith").unwrap();
             let app_info = VkApplicationInfo {
                 sType: VK_STRUCTURE_TYPE_APPLICATION_INFO, pNext: ptr::null(),
                 pApplicationName: app_name.as_ptr(), applicationVersion: 1,

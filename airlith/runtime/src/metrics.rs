@@ -98,124 +98,124 @@ impl PrometheusMetrics {
         };
 
         let mut out = String::with_capacity(4096);
-        out.push_str("# HELP tessera_requests_total Total inference requests by status\n");
-        out.push_str("# TYPE tessera_requests_total counter\n");
+        out.push_str("# HELP airlith_requests_total Total inference requests by status\n");
+        out.push_str("# TYPE airlith_requests_total counter\n");
         out.push_str(&format!(
-            "tessera_requests_total{{{lbl},status=\"ok\"}} {}\n",
+            "airlith_requests_total{{{lbl},status=\"ok\"}} {}\n",
             self.requests_ok.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "tessera_requests_total{{{lbl},status=\"error\"}} {}\n",
+            "airlith_requests_total{{{lbl},status=\"error\"}} {}\n",
             self.requests_err.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "tessera_requests_total{{{lbl},status=\"rejected\"}} {}\n",
+            "airlith_requests_total{{{lbl},status=\"rejected\"}} {}\n",
             self.requests_rejected.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP tessera_prompt_tokens_total Total prompt tokens processed\n");
-        out.push_str("# TYPE tessera_prompt_tokens_total counter\n");
+        out.push_str("# HELP airlith_prompt_tokens_total Total prompt tokens processed\n");
+        out.push_str("# TYPE airlith_prompt_tokens_total counter\n");
         out.push_str(&format!(
-            "tessera_prompt_tokens_total{{{lbl}}} {}\n",
+            "airlith_prompt_tokens_total{{{lbl}}} {}\n",
             self.prompt_tokens_total.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP tessera_generation_tokens_total Total generated tokens\n");
-        out.push_str("# TYPE tessera_generation_tokens_total counter\n");
+        out.push_str("# HELP airlith_generation_tokens_total Total generated tokens\n");
+        out.push_str("# TYPE airlith_generation_tokens_total counter\n");
         out.push_str(&format!(
-            "tessera_generation_tokens_total{{{lbl}}} {}\n",
+            "airlith_generation_tokens_total{{{lbl}}} {}\n",
             self.generation_tokens_total.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP tessera_active_requests Currently running requests\n");
-        out.push_str("# TYPE tessera_active_requests gauge\n");
+        out.push_str("# HELP airlith_active_requests Currently running requests\n");
+        out.push_str("# TYPE airlith_active_requests gauge\n");
         out.push_str(&format!(
-            "tessera_active_requests{{{lbl}}} {}\n",
+            "airlith_active_requests{{{lbl}}} {}\n",
             self.active_requests.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP tessera_queued_requests Requests waiting in scheduler queue\n");
-        out.push_str("# TYPE tessera_queued_requests gauge\n");
+        out.push_str("# HELP airlith_queued_requests Requests waiting in scheduler queue\n");
+        out.push_str("# TYPE airlith_queued_requests gauge\n");
         out.push_str(&format!(
-            "tessera_queued_requests{{{lbl}}} {}\n",
+            "airlith_queued_requests{{{lbl}}} {}\n",
             self.queued_requests.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP tessera_batches_total Total GPU forward batches executed\n");
-        out.push_str("# TYPE tessera_batches_total counter\n");
+        out.push_str("# HELP airlith_batches_total Total GPU forward batches executed\n");
+        out.push_str("# TYPE airlith_batches_total counter\n");
         out.push_str(&format!(
-            "tessera_batches_total{{{lbl}}} {}\n",
+            "airlith_batches_total{{{lbl}}} {}\n",
             self.total_batches.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP tessera_kv_cache_blocks_total Total physical BF16 KV cache blocks\n");
-        out.push_str("# TYPE tessera_kv_cache_blocks_total gauge\n");
-        out.push_str(&format!("tessera_kv_cache_blocks_total{{{lbl}}} {total_blks}\n"));
-        out.push_str("# HELP tessera_kv_cache_blocks_active Currently active KV cache blocks\n");
-        out.push_str("# TYPE tessera_kv_cache_blocks_active gauge\n");
-        out.push_str(&format!("tessera_kv_cache_blocks_active{{{lbl}}} {active_blks}\n"));
-        out.push_str("# HELP tessera_kv_cache_blocks_cached Cached Radix prefix blocks (ref_count=0)\n");
-        out.push_str("# TYPE tessera_kv_cache_blocks_cached gauge\n");
-        out.push_str(&format!("tessera_kv_cache_blocks_cached{{{lbl}}} {cached_blks}\n"));
-        out.push_str("# HELP tessera_kv_cache_shared_refs Copy-on-Write shared KV block references\n");
-        out.push_str("# TYPE tessera_kv_cache_shared_refs gauge\n");
+        out.push_str("# HELP airlith_kv_cache_blocks_total Total physical BF16 KV cache blocks\n");
+        out.push_str("# TYPE airlith_kv_cache_blocks_total gauge\n");
+        out.push_str(&format!("airlith_kv_cache_blocks_total{{{lbl}}} {total_blks}\n"));
+        out.push_str("# HELP airlith_kv_cache_blocks_active Currently active KV cache blocks\n");
+        out.push_str("# TYPE airlith_kv_cache_blocks_active gauge\n");
+        out.push_str(&format!("airlith_kv_cache_blocks_active{{{lbl}}} {active_blks}\n"));
+        out.push_str("# HELP airlith_kv_cache_blocks_cached Cached Radix prefix blocks (ref_count=0)\n");
+        out.push_str("# TYPE airlith_kv_cache_blocks_cached gauge\n");
+        out.push_str(&format!("airlith_kv_cache_blocks_cached{{{lbl}}} {cached_blks}\n"));
+        out.push_str("# HELP airlith_kv_cache_shared_refs Copy-on-Write shared KV block references\n");
+        out.push_str("# TYPE airlith_kv_cache_shared_refs gauge\n");
         out.push_str(&format!(
-            "tessera_kv_cache_shared_refs{{{lbl}}} {}\n",
+            "airlith_kv_cache_shared_refs{{{lbl}}} {}\n",
             self.kv_shared_refs.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP tessera_kv_cache_usage_ratio Ratio of active KV blocks to total blocks\n");
-        out.push_str("# TYPE tessera_kv_cache_usage_ratio gauge\n");
-        out.push_str(&format!("tessera_kv_cache_usage_ratio{{{lbl}}} {usage_ratio:.6}\n"));
+        out.push_str("# HELP airlith_kv_cache_usage_ratio Ratio of active KV blocks to total blocks\n");
+        out.push_str("# TYPE airlith_kv_cache_usage_ratio gauge\n");
+        out.push_str(&format!("airlith_kv_cache_usage_ratio{{{lbl}}} {usage_ratio:.6}\n"));
 
-        out.push_str("# HELP tessera_prefix_cache_hits_total Radix prefix cache block hits\n");
-        out.push_str("# TYPE tessera_prefix_cache_hits_total counter\n");
+        out.push_str("# HELP airlith_prefix_cache_hits_total Radix prefix cache block hits\n");
+        out.push_str("# TYPE airlith_prefix_cache_hits_total counter\n");
         out.push_str(&format!(
-            "tessera_prefix_cache_hits_total{{{lbl}}} {}\n",
+            "airlith_prefix_cache_hits_total{{{lbl}}} {}\n",
             self.prefix_cache_hits.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP tessera_prefix_tokens_reused_total Prompt tokens served directly from Radix KV cache\n");
-        out.push_str("# TYPE tessera_prefix_tokens_reused_total counter\n");
+        out.push_str("# HELP airlith_prefix_tokens_reused_total Prompt tokens served directly from Radix KV cache\n");
+        out.push_str("# TYPE airlith_prefix_tokens_reused_total counter\n");
         out.push_str(&format!(
-            "tessera_prefix_tokens_reused_total{{{lbl}}} {}\n",
+            "airlith_prefix_tokens_reused_total{{{lbl}}} {}\n",
             self.prefix_tokens_reused.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP tessera_ttft_seconds Time to first token histogram\n");
-        out.push_str("# TYPE tessera_ttft_seconds histogram\n");
+        out.push_str("# HELP airlith_ttft_seconds Time to first token histogram\n");
+        out.push_str("# TYPE airlith_ttft_seconds histogram\n");
         for (i, &b) in TTFT_BOUNDS.iter().enumerate() {
             out.push_str(&format!(
-                "tessera_ttft_seconds_bucket{{{lbl},le=\"{b}\"}} {}\n",
+                "airlith_ttft_seconds_bucket{{{lbl},le=\"{b}\"}} {}\n",
                 self.ttft_buckets[i].load(Ordering::Relaxed)
             ));
         }
         out.push_str(&format!(
-            "tessera_ttft_seconds_bucket{{{lbl},le=\"+Inf\"}} {}\n",
+            "airlith_ttft_seconds_bucket{{{lbl},le=\"+Inf\"}} {}\n",
             self.ttft_buckets[TTFT_BOUNDS.len()].load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "tessera_ttft_seconds_sum{{{lbl}}} {:.6}\n",
+            "airlith_ttft_seconds_sum{{{lbl}}} {:.6}\n",
             (self.ttft_sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0
         ));
         out.push_str(&format!(
-            "tessera_ttft_seconds_count{{{lbl}}} {}\n",
+            "airlith_ttft_seconds_count{{{lbl}}} {}\n",
             self.ttft_count.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP tessera_tpot_seconds Time per output token histogram\n");
-        out.push_str("# TYPE tessera_tpot_seconds histogram\n");
+        out.push_str("# HELP airlith_tpot_seconds Time per output token histogram\n");
+        out.push_str("# TYPE airlith_tpot_seconds histogram\n");
         for (i, &b) in TPOT_BOUNDS.iter().enumerate() {
             out.push_str(&format!(
-                "tessera_tpot_seconds_bucket{{{lbl},le=\"{b}\"}} {}\n",
+                "airlith_tpot_seconds_bucket{{{lbl},le=\"{b}\"}} {}\n",
                 self.tpot_buckets[i].load(Ordering::Relaxed)
             ));
         }
         out.push_str(&format!(
-            "tessera_tpot_seconds_bucket{{{lbl},le=\"+Inf\"}} {}\n",
+            "airlith_tpot_seconds_bucket{{{lbl},le=\"+Inf\"}} {}\n",
             self.tpot_buckets[TPOT_BOUNDS.len()].load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "tessera_tpot_seconds_sum{{{lbl}}} {:.6}\n",
+            "airlith_tpot_seconds_sum{{{lbl}}} {:.6}\n",
             (self.tpot_sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0
         ));
         out.push_str(&format!(
-            "tessera_tpot_seconds_count{{{lbl}}} {}\n",
+            "airlith_tpot_seconds_count{{{lbl}}} {}\n",
             self.tpot_count.load(Ordering::Relaxed)
         ));
         out

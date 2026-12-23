@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-TESSERA v0.6.0 Automated Production Verification & CI Regression Suite.
+Airlith v0.6.0 Automated Production Verification & CI Regression Suite.
 
-Verifies every production capability end-to-end against a live TESSERA v0.6.0 endpoint:
+Verifies every production capability end-to-end against a live Airlith v0.6.0 endpoint:
   1. Health & Split Probes (/health, /health/live, /health/ready) + Prometheus /metrics
   2. Real Sampling (temperature, top_p, top_k, seed determinism vs diversity, stop strings, rep penalty)
   3. Complex Typed Nested JSON Schema FSM Constrained Decoding (string, int, float, bool, array, enum, nested object)
@@ -42,7 +42,7 @@ def req_json(url: str, payload: dict | None = None, api_key: str | None = None) 
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="TESSERA v0.6.0 Automated Production CI Test Suite")
+    p = argparse.ArgumentParser(description="Airlith v0.6.0 Automated Production CI Test Suite")
     p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--api-key", default=None)
@@ -70,7 +70,7 @@ def main() -> None:
     st_r, _ = req_json(f"{base}/health/ready")
     check("Split probes /health/live & /health/ready", st_l == 200 and st_r == 200, f"live={st_l}, ready={st_r}")
     st_m, metrics_txt = req_json(f"{base}/metrics")
-    check("GET /metrics (Prometheus)", st_m == 200 and isinstance(metrics_txt, str) and "tessera_kv_cache_blocks_total" in metrics_txt and "tessera_ttft_seconds_bucket" in metrics_txt)
+    check("GET /metrics (Prometheus)", st_m == 200 and isinstance(metrics_txt, str) and "airlith_kv_cache_blocks_total" in metrics_txt and "airlith_ttft_seconds_bucket" in metrics_txt)
 
     # 2. Optional Bearer Auth check
     if args.expect_auth:
@@ -230,7 +230,7 @@ def main() -> None:
     check("Radix CoW Prefix Cache Sharing", all(s == 200 for s in statuses) and hits > 0 and reused > 0,
           f"hits={hits}, tokens_reused={reused}, cached_blocks={cached_blks}")
 
-    print(f"\n=== TESSERA v0.6.0 CI SUITE SUMMARY: {passed} PASSED, {failed} FAILED ===")
+    print(f"\n=== Airlith v0.6.0 CI SUITE SUMMARY: {passed} PASSED, {failed} FAILED ===")
     sys.exit(0 if failed == 0 else 1)
 
 

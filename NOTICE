@@ -1,8 +1,8 @@
-TESSERA — Zero-SDK Multi-Vendor Air-Gapped LLM Serving Engine
-Copyright 2026 Juan Felix Falcon (jfelixfalcon) and TESSERA Contributors.
+Airlith — Zero-SDK Multi-Vendor Air-Gapped LLM Serving Engine
+Copyright 2026 Juan Felix Falcon (jfelixfalcon) and Airlith Contributors.
 
-This product includes software developed by the TESSERA project
-(https://github.com/jfelixfalcon/TESSERA).
+This product includes software developed by the Airlith project
+(https://github.com/jfelixfalcon/Airlith).
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,7 +20,7 @@ limitations under the License.
 Third-Party Components and Specifications
 ========================================================================
 
-1. TESSERA Rust Runtime (`tessera/runtime/`):
+1. Airlith Rust Runtime (`airlith/runtime/`):
    - Uses `libc` (MIT OR Apache-2.0), `serde` (MIT OR Apache-2.0), and
      `serde_json` (MIT OR Apache-2.0).
    - Emits PTX 8.0 assembly and Khronos SPIR-V 1.3 binary modules from

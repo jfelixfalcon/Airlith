@@ -2,7 +2,7 @@
 //!
 //! - Bounded worker thread pool (no unbounded thread-per-connection DoS)
 //! - HTTP/1.1 Keep-Alive, socket timeouts (30s read / 180s write), 4 MiB body cap (`413`)
-//! - Constant-time Bearer API-key authentication (`--api-key` / `TESSERA_API_KEY`) on `/v1/*`
+//! - Constant-time Bearer API-key authentication (`--api-key` / `Airlith_API_KEY`) on `/v1/*`
 //! - Full OpenAI Chat Completions (`/v1/chat/completions`), Raw Completions (`/v1/completions`),
 //!   Models (`/v1/models`), Tools/Function Calling, `reasoning_content`, `stream_options.include_usage`
 //! - Native Prometheus `/metrics` + split `/health/live` & `/health/ready` + graceful `SIGTERM` drain!
@@ -134,7 +134,7 @@ pub fn serve(
 
     let workers = cfg.http_workers.clamp(4, 256);
     eprintln!(
-        "[tessera-http] Listening on http://{addr} (model={}, quant={}, kv={}, max_batch={}, workers={}, auth={})",
+        "[airlith-http] Listening on http://{addr} (model={}, quant={}, kv={}, max_batch={}, workers={}, auth={})",
         cfg.served_name,
         handle.info.quant_mode.as_str(),
         handle.info.kv_dtype,
@@ -157,7 +157,7 @@ pub fn serve(
         let sd = Arc::clone(&shutdown);
         worker_handles.push(
             thread::Builder::new()
-                .name(format!("tessera-http-{w_idx}"))
+                .name(format!("airlith-http-{w_idx}"))
                 .spawn(move || loop {
                     let stream = {
                         let Ok(guard) = rx.lock() else { break };
@@ -175,7 +175,7 @@ pub fn serve(
     loop {
         if shutdown.load(Ordering::Relaxed) {
             handle.draining.store(true, Ordering::Relaxed);
-            eprintln!("[tessera-http] SIGTERM/SIGINT received -> /health/ready=503, draining active requests...");
+            eprintln!("[airlith-http] SIGTERM/SIGINT received -> /health/ready=503, draining active requests...");
             break;
         }
         match listener.accept() {
@@ -206,7 +206,7 @@ pub fn serve(
         thread::sleep(Duration::from_millis(50));
     }
     drop(conn_tx);
-    eprintln!("[tessera-http] Graceful drain complete. Exiting cleanly.");
+    eprintln!("[airlith-http] Graceful drain complete. Exiting cleanly.");
     Ok(())
 }
 
@@ -322,7 +322,7 @@ fn handle_connection(
                 let status_code = if handle.draining.load(Ordering::Relaxed) { 503 } else { 200 };
                 let payload = json!({
                     "status": if status_code == 200 { "ok" } else { "draining" },
-                    "engine": "tessera-multivendor-zero-sdk",
+                    "engine": "airlith-multivendor-zero-sdk",
                     "version": "0.6.0",
                     "model": served_name,
                     "model_type": info.model_type,
@@ -385,7 +385,7 @@ fn handle_connection(
                     "data": [{
                         "id": served_name,
                         "object": "model",
-                        "owned_by": "tessera-zero-sdk"
+                        "owned_by": "airlith-zero-sdk"
                     }]
                 });
                 write_json(&mut stream, 200, &payload, keep_alive)?;
@@ -528,7 +528,7 @@ fn handle_chat_completions(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let id = format!("chatcmpl-tessera-{created}");
+    let id = format!("chatcmpl-airlith-{created}");
 
     let (resp_tx, resp_rx) = mpsc::channel();
     if let Err((code, msg)) = handle.submit(InferRequest {
@@ -578,7 +578,7 @@ fn handle_chat_completions(
                     break;
                 }
                 StreamEvent::Error(e) => {
-                    eprintln!("[tessera-http] generation error: {e}");
+                    eprintln!("[airlith-http] generation error: {e}");
                     break;
                 }
             }
@@ -640,7 +640,7 @@ fn handle_chat_completions(
                     "role": "assistant",
                     "content": null,
                     "tool_calls": [{
-                        "id": format!("call_tessera_{created}"),
+                        "id": format!("call_airlith_{created}"),
                         "type": "function",
                         "function": {"name": tname, "arguments": args_str}
                     }]
@@ -715,7 +715,7 @@ fn handle_raw_completions(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let id = format!("cmpl-tessera-{created}");
+    let id = format!("cmpl-airlith-{created}");
 
     let (resp_tx, resp_rx) = mpsc::channel();
     if let Err((code, msg)) = handle.submit(InferRequest {

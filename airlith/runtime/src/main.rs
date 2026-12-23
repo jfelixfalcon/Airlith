@@ -10,7 +10,7 @@ mod quant;
 mod sampler;
 mod server;
 mod spirv_emitter;
-mod tgraph;
+mod graph;
 mod tokenizer;
 mod vulkan_driver;
 
@@ -26,6 +26,13 @@ static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_posix_signal(_sig: libc::c_int) {
     GLOBAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn env_opt(suffix: &str) -> Option<String> {
+    env::var(format!("AIRLITH_{suffix}"))
+        .or_else(|_| env::var(format!("TESSERA_{suffix}")))
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_quant(s: &str) -> QuantMode {
@@ -49,32 +56,28 @@ fn main() {
     let mut host = String::from("0.0.0.0");
     let mut port: u16 = 8090;
     let mut max_seq_len: usize = 2048;
-    let mut backend_pref = env::var("TESSERA_BACKEND").unwrap_or_else(|_| "auto".to_string());
-    let mut quant_mode = env::var("TESSERA_QUANT")
+    let mut backend_pref = env_opt("BACKEND").unwrap_or_else(|| "auto".to_string());
+    let mut quant_mode = env_opt("QUANT")
         .map(|v| parse_quant(&v))
         .unwrap_or(QuantMode::Int4);
-    let mut max_batch_size: usize = env::var("TESSERA_MAX_BATCH_SIZE")
-        .ok()
+    let mut max_batch_size: usize = env_opt("MAX_BATCH_SIZE")
         .and_then(|v| v.parse().ok())
         .unwrap_or(16)
         .clamp(1, MAX_BATCH_SIZE);
-    let mut prefix_cache_enabled = env::var("TESSERA_NO_PREFIX_CACHE")
+    let mut prefix_cache_enabled = env_opt("NO_PREFIX_CACHE")
         .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let mut kv_cache_blocks: Option<usize> = env::var("TESSERA_KV_CACHE_BLOCKS")
-        .ok()
+    let mut kv_cache_blocks: Option<usize> = env_opt("KV_CACHE_BLOCKS")
         .and_then(|v| v.parse().ok());
-    let mut weight_cache_enabled = env::var("TESSERA_NO_WEIGHT_CACHE")
+    let mut weight_cache_enabled = env_opt("NO_WEIGHT_CACHE")
         .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let mut api_key: Option<String> = env::var("TESSERA_API_KEY").ok().filter(|s| !s.is_empty());
-    let mut signing_key: Option<String> = env::var("TESSERA_SIGNING_KEY").ok().filter(|s| !s.is_empty());
-    let mut http_workers: usize = env::var("TESSERA_HTTP_WORKERS")
-        .ok()
+    let mut api_key: Option<String> = env_opt("API_KEY");
+    let mut signing_key: Option<String> = env_opt("SIGNING_KEY");
+    let mut http_workers: usize = env_opt("HTTP_WORKERS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
-    let mut max_queue: usize = env::var("TESSERA_MAX_QUEUE")
-        .ok()
+    let mut max_queue: usize = env_opt("MAX_QUEUE")
         .and_then(|v| v.parse().ok())
         .unwrap_or(256);
 
@@ -218,7 +221,7 @@ fn main() {
                         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                         let _ = std::fs::write(dir.join(format!("{name}.spv")), bytes);
                     }
-                    eprintln!("[tessera] Dumped {} SPIR-V shaders to {}", shaders.len(), dir.display());
+                    eprintln!("[airlith] Dumped {} SPIR-V shaders to {}", shaders.len(), dir.display());
                     return;
                 }
             }
@@ -228,7 +231,7 @@ fn main() {
     }
 
     eprintln!(
-        "[tessera] Starting TESSERA v0.6.0 Production Multi-Vendor Zero-SDK Engine (backend={}, quant={}, kv=bf16, max_batch={}, prefix_cache={}, weight_cache={}, model={}, max_len={})",
+        "[airlith] Starting Airlith v0.6.0 Production Multi-Vendor Zero-SDK Engine (backend={}, quant={}, kv=bf16, max_batch={}, prefix_cache={}, weight_cache={}, model={}, max_len={})",
         backend_pref,
         quant_mode.as_str(),
         max_batch_size,
@@ -249,10 +252,10 @@ fn main() {
         signing_key,
     };
 
-    let eng = match engine::TesseraEngine::load(&model_dir, &cache_dir, &opts) {
+    let eng = match engine::AirlithEngine::load(&model_dir, &cache_dir, &opts) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("[tessera] FATAL: {e}");
+            eprintln!("[airlith] FATAL: {e}");
             std::process::exit(1);
         }
     };
@@ -277,7 +280,7 @@ fn main() {
         api_key,
     };
     if let Err(e) = server::serve(srv_cfg, handle, shutdown) {
-        eprintln!("[tessera] HTTP server failed: {e}");
+        eprintln!("[airlith] HTTP server failed: {e}");
         std::process::exit(1);
     }
 }

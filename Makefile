@@ -3,7 +3,7 @@ CONNECTED_REG ?= localhost:5001
 AIRGAP_REG ?= localhost:5002
 LEDGER ?= .lab-bundles/synced-digests.json
 
-.PHONY: tools lint-chart lab-up lab-down build-edge build-vllm-jit build-tessera build-tessera-universal build-tessera-multiarch test-ci sync-demo audit
+.PHONY: tools lint-chart lab-up lab-down build-edge build-vllm-jit build-airlith build-airlith-universal build-airlith-multiarch test-ci sync-demo audit
 
 tools:
 	mkdir -p bin
@@ -17,29 +17,29 @@ lint-chart:
 	helm template test-amd charts/universal-llm-serving -f charts/universal-llm-serving/values-amd-rocm.yaml >/dev/null
 	helm template test-intel charts/universal-llm-serving -f charts/universal-llm-serving/values-intel-xpu.yaml >/dev/null
 	helm template test-edge charts/universal-llm-serving -f charts/universal-llm-serving/values-edge-native.yaml >/dev/null
-	helm template test-tessera charts/universal-llm-serving -f charts/universal-llm-serving/values-tessera.yaml >/dev/null
-	helm template test-tessera-amd charts/universal-llm-serving -f charts/universal-llm-serving/values-tessera-amd-intel.yaml >/dev/null
-	helm template test-tessera-gemma4 charts/universal-llm-serving -f charts/universal-llm-serving/values-tessera-gemma4.yaml >/dev/null
-	helm template test-tessera-prod charts/universal-llm-serving -f charts/universal-llm-serving/values-tessera.yaml \
+	helm template test-airlith charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith.yaml >/dev/null
+	helm template test-airlith-amd charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith-amd-intel.yaml >/dev/null
+	helm template test-airlith-gemma4 charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith-gemma4.yaml >/dev/null
+	helm template test-airlith-prod charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith.yaml \
 	  --set pdb.enabled=true --set metrics.serviceMonitor.enabled=true --set autoscaling.enabled=true \
-	  --set auth.apiKeySecretName=tessera-api --set security.signingKeySecretName=tessera-hmac \
+	  --set auth.apiKeySecretName=airlith-api --set security.signingKeySecretName=airlith-hmac \
 	  --set security.hardenedContext=true >/dev/null
 
-build-tessera:
-	docker build -t $(CONNECTED_REG)/ai/tessera-zero-sdk:v0.6.0 -f tessera/runtime/Dockerfile tessera/runtime
-	docker push $(CONNECTED_REG)/ai/tessera-zero-sdk:v0.6.0
+build-airlith:
+	docker build -t $(CONNECTED_REG)/ai/airlith-zero-sdk:v0.6.0 -f airlith/runtime/Dockerfile airlith/runtime
+	docker push $(CONNECTED_REG)/ai/airlith-zero-sdk:v0.6.0
 
-build-tessera-universal:
-	docker build -t $(CONNECTED_REG)/ai/tessera-zero-sdk:v0.6.0-universal -f tessera/runtime/Dockerfile.universal tessera/runtime
-	docker push $(CONNECTED_REG)/ai/tessera-zero-sdk:v0.6.0-universal
+build-airlith-universal:
+	docker build -t $(CONNECTED_REG)/ai/airlith-zero-sdk:v0.6.0-universal -f airlith/runtime/Dockerfile.universal airlith/runtime
+	docker push $(CONNECTED_REG)/ai/airlith-zero-sdk:v0.6.0-universal
 
-build-tessera-multiarch:
+build-airlith-multiarch:
 	docker buildx build --platform linux/amd64,linux/arm64 \
-	  -t $(CONNECTED_REG)/ai/tessera-zero-sdk:v0.6.0-universal \
-	  -f tessera/runtime/Dockerfile.universal tessera/runtime --push
+	  -t $(CONNECTED_REG)/ai/airlith-zero-sdk:v0.6.0-universal \
+	  -f airlith/runtime/Dockerfile.universal airlith/runtime --push
 
 test-ci:
-	python3 tools/audit/test_tessera_suite.py --base-url http://127.0.0.1:8090 --model gemma-4-e2b-it
+	python3 tools/audit/test_airlith_suite.py --base-url http://127.0.0.1:8090 --model gemma-4-e2b-it
 
 lab-up:
 	./kind/setup-airgap-lab.sh
