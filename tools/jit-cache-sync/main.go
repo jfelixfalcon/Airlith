@@ -333,6 +333,9 @@ func extractTarGz(r io.Reader, dstDir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := os.MkdirAll(absBase, 0o755); err != nil {
+		return 0, err
+	}
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return 0, err
@@ -371,11 +374,11 @@ func extractTarGz(r io.Reader, dstDir string) (int, error) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return count, err
 		}
-		tmp := target + ".tmp"
-		out, err := os.Create(tmp)
+		out, err := os.CreateTemp(absBase, ".jit-extract-*.tmp")
 		if err != nil {
 			return count, err
 		}
+		tmp := out.Name()
 		n, copyErr := io.Copy(out, io.LimitReader(tr, maxCacheFileBytes+1))
 		closeErr := out.Close()
 		if copyErr != nil {
@@ -394,6 +397,10 @@ func extractTarGz(r io.Reader, dstDir string) (int, error) {
 		if totalBytes > maxCacheTotalBytes {
 			os.Remove(tmp)
 			return count, fmt.Errorf("extracted archive exceeds max size (%d bytes)", maxCacheTotalBytes)
+		}
+		if err := os.Chmod(tmp, 0o644); err != nil {
+			os.Remove(tmp)
+			return count, err
 		}
 		if err := os.Rename(tmp, target); err != nil {
 			os.Remove(tmp)
