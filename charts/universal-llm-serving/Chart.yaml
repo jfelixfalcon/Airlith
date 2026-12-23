@@ -2,8 +2,8 @@ apiVersion: v2
 name: universal-llm-serving
 description: Universal, multi-vendor, air-gapped LLM serving chart supporting Airlith (Zero-SDK PTX 8.0 + SPIR-V 1.3), modular JIT-first vLLM, and edge-native llama.cpp on any Kubernetes 1.24+ cluster (RWO PVCs only, zero RWX)
 type: application
-version: 0.6.0
-appVersion: "0.6.0"
+version: 0.6.2
+appVersion: "0.6.2"
 home: https://github.com/jfelixfalcon/Airlith
 sources:
   - https://github.com/jfelixfalcon/Airlith
