@@ -115,11 +115,17 @@ autoscaling:
 auth:
   apiKeySecretName: ""
   apiKeySecretKey: "api-key"
+  adminApiEnabled: false
+  adminKeySecretName: ""
+  adminKeySecretKey: "admin-key"
 
-# Optional cryptographic cartridge signing key & hardened container securityContext
+# Optional cryptographic cartridge signing & hardened container securityContext
 security:
   signingKeySecretName: ""
   signingKeySecretKey: "signing-key"
+  # Multi-key Ed25519 public verification keys (non-secret ConfigMap or inline list — private key stays offline!)
+  ed25519PubkeysConfigMapName: ""
+  ed25519PubkeysConfigMapKey: "pubkeys"
   # Enforces Pod Security Standard "restricted" defaults (non-root 65532:65532, readOnlyRootFilesystem,
   # allowPrivilegeEscalation=false, drop ALL capabilities, RuntimeDefault seccomp) whenever
   # hardware.hostGpuPassthrough.enabled is false.
@@ -127,6 +133,11 @@ security:
   runAsUser: 65532
   runAsGroup: 65532
   fsGroup: 65532
+
+# Optional W3C traceparent / lightweight plaintext OTLP/HTTP JSON tracing (in-cluster collector)
+tracing:
+  otlpEndpoint: ""
+  serviceName: "airlith-server"
 
 nodeSelector: {}
 tolerations: []
@@ -137,3 +148,5 @@ networkPolicy:
   enabled: false
   allowRegistryCIDR: "10.0.0.0/8"
   allowRegistryPort: 5000
+  allowOtlpCIDR: ""
+  allowOtlpPort: 4318

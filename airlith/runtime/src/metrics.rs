@@ -22,7 +22,11 @@ pub struct PrometheusMetrics {
     pub kv_blocks_total: AtomicUsize,
     pub kv_blocks_active: AtomicUsize,
     pub kv_blocks_cached: AtomicUsize,
+    pub kv_blocks_pinned: AtomicUsize,
     pub kv_shared_refs: AtomicUsize,
+
+    pub vram_used_bytes: AtomicU64,
+    pub vram_total_bytes: AtomicU64,
 
     ttft_buckets: [AtomicU64; 11],
     ttft_sum_us: AtomicU64,
@@ -50,7 +54,10 @@ impl Default for PrometheusMetrics {
             kv_blocks_total: AtomicUsize::new(0),
             kv_blocks_active: AtomicUsize::new(0),
             kv_blocks_cached: AtomicUsize::new(0),
+            kv_blocks_pinned: AtomicUsize::new(0),
             kv_shared_refs: AtomicUsize::new(0),
+            vram_used_bytes: AtomicU64::new(0),
+            vram_total_bytes: AtomicU64::new(0),
             ttft_buckets: Default::default(),
             ttft_sum_us: AtomicU64::new(0),
             ttft_count: AtomicU64::new(0),
@@ -154,6 +161,24 @@ impl PrometheusMetrics {
         out.push_str("# HELP airlith_kv_cache_blocks_cached Cached Radix prefix blocks (ref_count=0)\n");
         out.push_str("# TYPE airlith_kv_cache_blocks_cached gauge\n");
         out.push_str(&format!("airlith_kv_cache_blocks_cached{{{lbl}}} {cached_blks}\n"));
+        out.push_str("# HELP airlith_kv_cache_blocks_pinned Protected pinned Radix prefix blocks\n");
+        out.push_str("# TYPE airlith_kv_cache_blocks_pinned gauge\n");
+        out.push_str(&format!(
+            "airlith_kv_cache_blocks_pinned{{{lbl}}} {}\n",
+            self.kv_blocks_pinned.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP airlith_vram_used_bytes Device VRAM (or CPU backend RAM) bytes used\n");
+        out.push_str("# TYPE airlith_vram_used_bytes gauge\n");
+        out.push_str(&format!(
+            "airlith_vram_used_bytes{{{lbl}}} {}\n",
+            self.vram_used_bytes.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP airlith_vram_total_bytes Total device VRAM (or host RAM) bytes available\n");
+        out.push_str("# TYPE airlith_vram_total_bytes gauge\n");
+        out.push_str(&format!(
+            "airlith_vram_total_bytes{{{lbl}}} {}\n",
+            self.vram_total_bytes.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP airlith_kv_cache_shared_refs Copy-on-Write shared KV block references\n");
         out.push_str("# TYPE airlith_kv_cache_shared_refs gauge\n");
         out.push_str(&format!(

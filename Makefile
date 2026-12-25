@@ -20,9 +20,13 @@ lint-chart:
 	helm template test-airlith charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith.yaml >/dev/null
 	helm template test-airlith-amd charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith-amd-intel.yaml >/dev/null
 	helm template test-airlith-gemma4 charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith-gemma4.yaml >/dev/null
+	helm template test-airlith-cpu charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith-cpu.yaml >/dev/null
 	helm template test-airlith-prod charts/universal-llm-serving -f charts/universal-llm-serving/values-airlith.yaml \
 	  --set pdb.enabled=true --set metrics.serviceMonitor.enabled=true --set autoscaling.enabled=true \
-	  --set auth.apiKeySecretName=airlith-api --set security.signingKeySecretName=airlith-hmac \
+	  --set auth.apiKeySecretName=airlith-api --set auth.adminApiEnabled=true --set auth.adminKeySecretName=airlith-admin \
+	  --set security.signingKeySecretName=airlith-hmac --set security.ed25519PubkeysConfigMapName=airlith-ed25519 \
+	  --set tracing.otlpEndpoint=http://otel-collector:4318/v1/traces \
+	  --set networkPolicy.enabled=true --set networkPolicy.allowOtlpCIDR=10.96.0.0/12 \
 	  --set security.hardenedContext=true >/dev/null
 
 build-airlith:

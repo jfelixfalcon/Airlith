@@ -16,13 +16,16 @@ const ARGMAX_PARTS: u32 = 64;
 const MAX_CACHED_GRAPHS: usize = 64;
 
 struct CudaKernels {
-    _module: CUmodule,
+    module: CUmodule,
     embed: CUfunction,
+    pos_embed_add: CUfunction,
     rmsnorm: CUfunction,
+    layernorm: CUfunction,
     rope: CUfunction,
     kv_write: CUfunction,
     paged_attn: HashMap<u32, CUfunction>,
     gated_act: CUfunction,
+    elem_act: CUfunction,
     residual_add: CUfunction,
     elem_scale: CUfunction,
     copy_slice: CUfunction,
@@ -57,6 +60,7 @@ unsafe impl Sync for GraphHandle {}
 pub struct CudaPtxBackend {
     driver: CudaDriver,
     info: BackendInfo,
+    allocated_bytes: usize,
     ptrs: Vec<CUdeviceptr>,
     kernels: Option<CudaKernels>,
     wide_gemv: Option<GemvConfig>,
@@ -87,6 +91,7 @@ impl CudaPtxBackend {
         Ok(Self {
             driver,
             info,
+            allocated_bytes: 0,
             ptrs: Vec::new(),
             kernels: None,
             wide_gemv: None,
@@ -173,6 +178,22 @@ impl CudaPtxBackend {
                 self.driver
                     .launch(k.embed, ((dim + 255) / 256, batch, 1), (256, 1, 1), 0, &mut args)
             }
+            CompiledOp::PosEmbedAdd { inout, pos_weight, type_weight, dim } => {
+                let mut p_io = self.ptrs[inout];
+                let mut p_pw = self.ptrs[pos_weight];
+                let mut p_tw = type_weight.map(|w| self.ptrs[w]).unwrap_or(0);
+                let mut p_meta = self.meta_ptr;
+                let mut p_d = dim;
+                let mut args: [*mut c_void; 5] = [
+                    &mut p_io as *mut _ as *mut c_void,
+                    &mut p_pw as *mut _ as *mut c_void,
+                    &mut p_tw as *mut _ as *mut c_void,
+                    &mut p_meta as *mut _ as *mut c_void,
+                    &mut p_d as *mut _ as *mut c_void,
+                ];
+                self.driver
+                    .launch(k.pos_embed_add, ((dim + 255) / 256, batch, 1), (256, 1, 1), 0, &mut args)
+            }
             CompiledOp::FusedRMSNorm { out, input, weight, n, eps, weight_offset, num_heads } => {
                 let mut p_out = self.ptrs[out];
                 let mut p_in = self.ptrs[input];
@@ -192,6 +213,26 @@ impl CudaPtxBackend {
                 ];
                 self.driver
                     .launch(k.rmsnorm, (batch * num_heads, 1, 1), (256, 1, 1), 0, &mut args)
+            }
+            CompiledOp::LayerNorm { out, input, weight, bias, n, eps } => {
+                let mut p_out = self.ptrs[out];
+                let mut p_in = self.ptrs[input];
+                let mut p_w = self.ptrs[weight];
+                let mut p_b = bias.map(|b| self.ptrs[b]).unwrap_or(0);
+                let mut p_n = n;
+                let mut p_eps = eps;
+                let mut p_off = rms_src_row_off;
+                let mut args: [*mut c_void; 7] = [
+                    &mut p_out as *mut _ as *mut c_void,
+                    &mut p_in as *mut _ as *mut c_void,
+                    &mut p_w as *mut _ as *mut c_void,
+                    &mut p_b as *mut _ as *mut c_void,
+                    &mut p_n as *mut _ as *mut c_void,
+                    &mut p_eps as *mut _ as *mut c_void,
+                    &mut p_off as *mut _ as *mut c_void,
+                ];
+                self.driver
+                    .launch(k.layernorm, (batch, 1, 1), (256, 1, 1), 0, &mut args)
             }
             CompiledOp::TileGEMM { out, input, weight, bias, out_dim, in_dim } => {
                 if batch == 1 {
@@ -385,6 +426,18 @@ impl CudaPtxBackend {
                 ];
                 self.driver
                     .launch(k.gated_act, ((size + 255) / 256, batch, 1), (256, 1, 1), 0, &mut args)
+            }
+            CompiledOp::ElemAct { inout, size, act } => {
+                let mut p_io = self.ptrs[inout];
+                let mut p_n = size;
+                let mut p_a = act as u32;
+                let mut args: [*mut c_void; 3] = [
+                    &mut p_io as *mut _ as *mut c_void,
+                    &mut p_n as *mut _ as *mut c_void,
+                    &mut p_a as *mut _ as *mut c_void,
+                ];
+                self.driver
+                    .launch(k.elem_act, ((size + 255) / 256, batch, 1), (256, 1, 1), 0, &mut args)
             }
             CompiledOp::ResidualAdd { inout, addend, n, alpha, beta } => {
                 let mut p_io = self.ptrs[inout];
@@ -708,7 +761,18 @@ impl CudaPtxBackend {
 
 impl Drop for CudaPtxBackend {
     fn drop(&mut self) {
+        let _ = self.driver.bind_current_thread();
+        let _ = self.driver.sync_stream();
         self.clear_graphs();
+        if let Some(k) = self.kernels.take() {
+            self.driver.unload_module(k.module);
+        }
+        for ptr in self.ptrs.drain(..) {
+            self.driver.mem_free(ptr);
+        }
+        self.driver.mem_free(self.meta_ptr);
+        self.driver.mem_free(self.argmax_vals_ptr);
+        self.driver.mem_free(self.argmax_idxs_ptr);
     }
 }
 
@@ -721,10 +785,18 @@ impl GpuBackend for CudaPtxBackend {
         self.driver.bind_current_thread()
     }
 
+    fn memory_info(&self) -> (u64, u64) {
+        self.driver
+            .mem_info()
+            .unwrap_or((self.allocated_bytes as u64, 0))
+    }
+
     fn alloc(&mut self, bytes: usize) -> Result<GpuBuf, String> {
-        let ptr = self.driver.alloc(bytes)?;
+        let sz = bytes.max(16);
+        let ptr = self.driver.alloc(sz)?;
         let id = self.ptrs.len();
         self.ptrs.push(ptr);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(sz);
         Ok(id)
     }
 
@@ -754,13 +826,16 @@ impl GpuBackend for CudaPtxBackend {
             paged_attn.insert(hd, self.driver.get_function(module, &fn_name)?);
         }
         self.kernels = Some(CudaKernels {
-            _module: module,
+            module,
             embed: self.driver.get_function(module, "embed_bf16_to_f32")?,
+            pos_embed_add: self.driver.get_function(module, "pos_embed_add_bf16_to_f32")?,
             rmsnorm: self.driver.get_function(module, "rmsnorm_f32_bf16w")?,
+            layernorm: self.driver.get_function(module, "layernorm_f32_bf16w")?,
             rope: self.driver.get_function(module, "rope_neox_inplace_f32")?,
             kv_write: self.driver.get_function(module, "kv_cache_write_paged")?,
             paged_attn,
             gated_act: self.driver.get_function(module, "gated_act_f32")?,
+            elem_act: self.driver.get_function(module, "elem_act_f32")?,
             residual_add: self.driver.get_function(module, "residual_add_f32")?,
             elem_scale: self.driver.get_function(module, "elem_scale_f32")?,
             copy_slice: self.driver.get_function(module, "copy_slice_f32")?,
@@ -879,5 +954,20 @@ impl GpuBackend for CudaPtxBackend {
             self.driver.sync_stream()?;
             Ok(Vec::new())
         }
+    }
+
+    fn run_ops_slice(&mut self, ops: &[CompiledOp], meta: &[BatchTokenMeta]) -> Result<(), String> {
+        let b = meta.len() as u32;
+        if b == 0 {
+            return Ok(());
+        }
+        let m_bytes = unsafe {
+            std::slice::from_raw_parts(meta.as_ptr() as *const u8, meta.len() * 16)
+        };
+        self.driver.copy_htod_async(self.meta_ptr, m_bytes)?;
+        for op in ops {
+            self.launch_op(op, b, 0)?;
+        }
+        self.driver.sync_stream()
     }
 }

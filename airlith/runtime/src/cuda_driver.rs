@@ -78,6 +78,10 @@ type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> CUresult;
 type FnCuEventSynchronize = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventElapsedTime = unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult;
 type FnCuEventDestroyV2 = unsafe extern "C" fn(CUevent) -> CUresult;
+type FnCuMemGetInfoV2 = unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult;
+type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> CUresult;
+type FnCuStreamDestroyV2 = unsafe extern "C" fn(CUstream) -> CUresult;
+type FnCuCtxDestroyV2 = unsafe extern "C" fn(CUcontext) -> CUresult;
 
 pub struct DeviceInfo {
     pub name: String,
@@ -115,6 +119,10 @@ pub struct CudaDriver {
     cuEventSynchronize: FnCuEventSynchronize,
     cuEventElapsedTime: FnCuEventElapsedTime,
     cuEventDestroy: FnCuEventDestroyV2,
+    cuMemGetInfo: Option<FnCuMemGetInfoV2>,
+    cuModuleUnload: Option<FnCuModuleUnload>,
+    cuStreamDestroy: Option<FnCuStreamDestroyV2>,
+    cuCtxDestroy: Option<FnCuCtxDestroyV2>,
 }
 
 unsafe impl Send for CudaDriver {}
@@ -215,6 +223,14 @@ impl CudaDriver {
             let cuGraphDestroy: Option<FnCuGraphDestroy> = load_sym_opt(lib, "cuGraphDestroy");
             let cuGraphExecDestroy: Option<FnCuGraphExecDestroy> =
                 load_sym_opt(lib, "cuGraphExecDestroy");
+            let cuMemGetInfo: Option<FnCuMemGetInfoV2> =
+                load_sym_opt(lib, "cuMemGetInfo_v2");
+            let cuModuleUnload: Option<FnCuModuleUnload> =
+                load_sym_opt(lib, "cuModuleUnload");
+            let cuStreamDestroy: Option<FnCuStreamDestroyV2> =
+                load_sym_opt(lib, "cuStreamDestroy_v2");
+            let cuCtxDestroy: Option<FnCuCtxDestroyV2> =
+                load_sym_opt(lib, "cuCtxDestroy_v2");
 
             check(cuInit(0), "cuInit")?;
             let mut driver_version: c_int = 0;
@@ -294,6 +310,10 @@ impl CudaDriver {
                 cuEventSynchronize,
                 cuEventElapsedTime,
                 cuEventDestroy,
+                cuMemGetInfo,
+                cuModuleUnload,
+                cuStreamDestroy,
+                cuCtxDestroy,
             })
         }
     }
@@ -313,6 +333,36 @@ impl CudaDriver {
         let mut ptr: CUdeviceptr = 0;
         unsafe { check((self.cuMemAlloc)(&mut ptr, bytes.max(16)), "cuMemAlloc_v2")? };
         Ok(ptr)
+    }
+
+    pub fn mem_free(&self, ptr: CUdeviceptr) {
+        if ptr != 0 {
+            unsafe {
+                let _ = (self.cuMemFree)(ptr);
+            }
+        }
+    }
+
+    pub fn unload_module(&self, module: CUmodule) {
+        if !module.is_null() {
+            if let Some(f) = self.cuModuleUnload {
+                unsafe {
+                    let _ = f(module);
+                }
+            }
+        }
+    }
+
+    pub fn mem_info(&self) -> Option<(u64, u64)> {
+        let f = self.cuMemGetInfo?;
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        let res = unsafe { f(&mut free_b, &mut total_b) };
+        if res == 0 && total_b > 0 {
+            Some((total_b.saturating_sub(free_b) as u64, total_b as u64))
+        } else {
+            None
+        }
     }
 
     pub fn copy_htod(&self, dst: CUdeviceptr, src: &[u8]) -> Result<(), String> {
@@ -518,5 +568,24 @@ impl CudaDriver {
             let _ = (self.cuEventDestroy)(stop);
         }
         Ok(ms / (iters as f32))
+    }
+}
+
+impl Drop for CudaDriver {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.cuCtxSetCurrent)(self.ctx);
+            let _ = (self.cuStreamSynchronize)(self.stream);
+            if let Some(sd) = self.cuStreamDestroy {
+                if !self.stream.is_null() {
+                    let _ = sd(self.stream);
+                }
+            }
+            if let Some(cd) = self.cuCtxDestroy {
+                if !self.ctx.is_null() {
+                    let _ = cd(self.ctx);
+                }
+            }
+        }
     }
 }

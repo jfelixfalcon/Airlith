@@ -14,6 +14,7 @@ use std::path::Path;
 pub enum TokenizerMode {
     ByteLevel,
     Metaspace,
+    WordPiece,
 }
 
 pub struct BpeTokenizer {
@@ -28,6 +29,9 @@ pub struct BpeTokenizer {
     byte_decoder: HashMap<char, u8>,
     add_prefix_space: bool,
     byte_fallback_ids: [Option<u32>; 256],
+    wp_lowercase: bool,
+    wp_prefix: String,
+    wp_unk_id: u32,
 }
 
 fn build_byte_tables() -> ([char; 256], HashMap<char, u8>) {
@@ -62,6 +66,15 @@ fn build_byte_tables() -> ([char; 256], HashMap<char, u8>) {
 }
 
 fn detect_tokenizer_mode(root: &Value) -> (TokenizerMode, bool) {
+    let model_type = root
+        .pointer("/model/type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if model_type.eq_ignore_ascii_case("WordPiece")
+        || root.pointer("/model/continuing_subword_prefix").is_some()
+    {
+        return (TokenizerMode::WordPiece, false);
+    }
     let dec_str = root.get("decoder").map(|v| v.to_string()).unwrap_or_default();
     let norm_str = root.get("normalizer").map(|v| v.to_string()).unwrap_or_default();
     let pre_str = root.get("pre_tokenizer").map(|v| v.to_string()).unwrap_or_default();
@@ -91,8 +104,12 @@ impl BpeTokenizer {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Read tokenizer {}: {e}", path.display()))?;
+        Self::from_str(&raw)
+    }
+
+    pub fn from_str(raw: &str) -> Result<Self, String> {
         let root: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("Parse tokenizer.json: {e}"))?;
+            serde_json::from_str(raw).map_err(|e| format!("Parse tokenizer.json: {e}"))?;
 
         let (mode, add_prefix_space) = detect_tokenizer_mode(&root);
 
@@ -181,6 +198,21 @@ impl BpeTokenizer {
         }
 
         let (byte_encoder, byte_decoder) = build_byte_tables();
+        let wp_lowercase = root
+            .pointer("/normalizer/lowercase")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let wp_prefix = root
+            .pointer("/model/continuing_subword_prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or("##")
+            .to_string();
+        let unk_tok = root
+            .pointer("/model/unk_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("[UNK]");
+        let wp_unk_id = vocab.get(unk_tok).copied().unwrap_or(0);
+
         eprintln!(
             "[airlith-tok] Loaded {:?} tokenizer: vocab={}, merges={}, specials={}",
             mode,
@@ -199,7 +231,15 @@ impl BpeTokenizer {
             byte_decoder,
             add_prefix_space,
             byte_fallback_ids,
+            wp_lowercase,
+            wp_prefix,
+            wp_unk_id,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn mode(&self) -> TokenizerMode {
+        self.mode
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -240,6 +280,75 @@ impl BpeTokenizer {
 
     fn encode_plain(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
         match self.mode {
+            TokenizerMode::WordPiece => {
+                let norm = if self.wp_lowercase {
+                    text.to_lowercase()
+                } else {
+                    text.to_string()
+                };
+                let mut words: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                for ch in norm.chars() {
+                    if ch.is_whitespace() {
+                        if !cur.is_empty() {
+                            words.push(std::mem::take(&mut cur));
+                        }
+                    } else if ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && ch != '_') {
+                        if !cur.is_empty() {
+                            words.push(std::mem::take(&mut cur));
+                        }
+                        words.push(ch.to_string());
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if !cur.is_empty() {
+                    words.push(cur);
+                }
+                let mut cand = String::with_capacity(64);
+                for word in words {
+                    if word.len() > 200 {
+                        out.push(self.wp_unk_id);
+                        continue;
+                    }
+                    let mut start = 0usize;
+                    let mut word_ids: Vec<u32> = Vec::new();
+                    let mut bad = false;
+                    while start < word.len() {
+                        let mut end = word.len();
+                        let mut matched: Option<u32> = None;
+                        while start < end {
+                            cand.clear();
+                            if start > 0 {
+                                cand.push_str(&self.wp_prefix);
+                            }
+                            cand.push_str(&word[start..end]);
+                            if let Some(&id) = self.vocab.get(&cand) {
+                                matched = Some(id);
+                                break;
+                            }
+                            let prev = word[..end]
+                                .char_indices()
+                                .last()
+                                .map(|(i, _)| i)
+                                .unwrap_or(start);
+                            end = prev;
+                        }
+                        if let Some(id) = matched {
+                            word_ids.push(id);
+                            start = end;
+                        } else {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if bad || word_ids.is_empty() {
+                        out.push(self.wp_unk_id);
+                    } else {
+                        out.extend_from_slice(&word_ids);
+                    }
+                }
+            }
             TokenizerMode::Metaspace => {
                 // Gemma 2/3/4 & SentencePiece BPE: replace ' ' with '▁', split preserving boundaries, run ID-BPE!
                 let mut normalized = String::with_capacity(text.len() + 4);
@@ -454,6 +563,13 @@ impl BpeTokenizer {
             return String::new();
         };
         match self.mode {
+            TokenizerMode::WordPiece => {
+                if let Some(rest) = tok.strip_prefix(&self.wp_prefix) {
+                    rest.to_string()
+                } else {
+                    format!(" {tok}")
+                }
+            }
             TokenizerMode::Metaspace => {
                 if let Some(b) = parse_byte_token(tok) {
                     return String::from_utf8_lossy(&[b]).into_owned();
@@ -584,5 +700,70 @@ impl BpeTokenizer {
         }
         ids.extend(self.encode(&prompt));
         ids
+    }
+
+    /// Formats a text input for embedding models (wraps `[CLS]`/`[SEP]` for WordPiece/BERT,
+    /// `<s>`/`</s>` or `<bos>`/`<eos>` for SentencePiece/Gemma, or appends EOS for Qwen3-Embedding).
+    pub fn encode_for_embedding(
+        &self,
+        text: &str,
+        add_bos: bool,
+        bos_id: u32,
+        eos_id: Option<u32>,
+        bidirectional: bool,
+    ) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if self.mode == TokenizerMode::WordPiece {
+            if let Some(cls) = self.token_id("[CLS]").or_else(|| Some(bos_id)) {
+                ids.push(cls);
+            }
+            ids.extend(self.encode(text));
+            if let Some(sep) = self.token_id("[SEP]").or(eos_id) {
+                ids.push(sep);
+            }
+            return ids;
+        }
+        if add_bos {
+            ids.push(bos_id);
+        }
+        ids.extend(self.encode(text));
+        if let Some(eid) = eos_id {
+            if !bidirectional || self.mode == TokenizerMode::Metaspace {
+                if ids.last() != Some(&eid) {
+                    ids.push(eid);
+                }
+            }
+        }
+        ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wordpiece_tokenizer_splits_subwords_and_wraps_cls_sep() {
+        let tj = r###"{
+            "normalizer": {"type": "BertNormalizer", "lowercase": true},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "vocab": {
+                    "[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102,
+                    "air": 200, "##lith": 201, "alert": 202, "##s": 203, "!": 204
+                }
+            },
+            "added_tokens": [
+                {"id": 100, "content": "[UNK]", "special": true},
+                {"id": 101, "content": "[CLS]", "special": true},
+                {"id": 102, "content": "[SEP]", "special": true}
+            ]
+        }"###;
+        let tok = BpeTokenizer::from_str(tj).unwrap();
+        assert_eq!(tok.mode(), TokenizerMode::WordPiece);
+        let ids = tok.encode_for_embedding("Airlith Alerts!", false, 101, Some(102), true);
+        assert_eq!(ids, vec![101, 200, 201, 202, 203, 204, 102]);
     }
 }

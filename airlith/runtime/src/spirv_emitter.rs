@@ -1776,6 +1776,197 @@ pub fn emit_spv_gated_act() -> Vec<u32> {
     b.finish()
 }
 
+/// 7b. Batched Non-Gated ElemAct (act=0: SiLU, act=1: GeLU_tanh): grid (ceil(n/256), B, 1); pc: p0=n, p1=act_kind
+pub fn emit_spv_elem_act() -> Vec<u32> {
+    let mut b = SpvBuilder::new((256, 1, 1), &[(0, BufKind::F32)], false);
+    let gid = b.builtin_x(b.v_gid); let b_idx = b.builtin_y(b.v_wg_id);
+    let n = b.pc_u32(0); let act_kind = b.pc_u32(1);
+    let valid = b.op2(OP_ULESS_THAN, b.t_bool, gid, n);
+    b.if_then(valid, |b| {
+        let base = b.op2(OP_IMUL, b.t_u32, b_idx, n);
+        let idx = b.op2(OP_IADD, b.t_u32, base, gid);
+        let x = b.buf_f32_load(0, idx);
+        let y = b.spv_act(x, act_kind);
+        b.buf_f32_store(0, idx, y);
+    });
+    b.finish()
+}
+
+/// 7c. Batched PosEmbedAdd (learned pos_weight[pos] + optional type_weight[0]):
+///     b0=inout(f32), b1=pos_weight(u32 bf16), b2=type_weight(u32 bf16), b5=meta(u32); pc: p0=dim, p1=has_type
+pub fn emit_spv_pos_embed_add() -> Vec<u32> {
+    let mut b = SpvBuilder::new(
+        (256, 1, 1),
+        &[(0, BufKind::F32), (1, BufKind::U32), (2, BufKind::U32), (5, BufKind::U32)],
+        false,
+    );
+    let gid = b.builtin_x(b.v_gid);
+    let b_idx = b.builtin_y(b.v_wg_id);
+    let dim = b.pc_u32(0);
+    let has_type = b.pc_u32(1);
+    let c0 = b.cu32(0); let c1 = b.cu32(1); let c2 = b.cu32(2);
+    let valid = b.op2(OP_ULESS_THAN, b.t_bool, gid, dim);
+    b.if_then(valid, |b| {
+        let mbase = b.op2(OP_SHIFT_LEFT_LOGICAL, b.t_u32, b_idx, c2);
+        let mpos = b.op2(OP_IADD, b.t_u32, mbase, c1);
+        let pos = b.buf_u32_load(5, mpos);
+        let pbase = b.op2(OP_IMUL, b.t_u32, pos, dim);
+        let pidx = b.op2(OP_IADD, b.t_u32, pbase, gid);
+        let pv = b.buf_bf16_load(1, pidx);
+        let v_add = b.var_f32(pv);
+        let do_type = b.op2(OP_INOTEQUAL, b.t_bool, has_type, c0);
+        b.if_then(do_type, |b| {
+            let tv = b.buf_bf16_load(2, gid);
+            let cur = b.load_f32(v_add);
+            let sum = b.op2(OP_FADD, b.t_f32, cur, tv);
+            b.store(v_add, sum);
+        });
+        let obase = b.op2(OP_IMUL, b.t_u32, b_idx, dim);
+        let oidx = b.op2(OP_IADD, b.t_u32, obase, gid);
+        let cur_x = b.buf_f32_load(0, oidx);
+        let add_v = b.load_f32(v_add);
+        let res = b.op2(OP_FADD, b.t_f32, cur_x, add_v);
+        b.buf_f32_store(0, oidx, res);
+    });
+    b.finish()
+}
+
+/// 7d. Batched LayerNorm (mean + var + BF16 weight + optional BF16 bias):
+///     b0=out(f32), b1=in(f32), b2=w(u32 bf16), b3=bias(u32 bf16); pc: p0=n, p1=eps, p2=src_row_off, p3=has_bias
+pub fn emit_spv_layernorm() -> Vec<u32> {
+    let mut b = SpvBuilder::new(
+        (256, 1, 1),
+        &[(0, BufKind::F32), (1, BufKind::F32), (2, BufKind::U32), (3, BufKind::U32)],
+        true,
+    );
+    let smem = b.add_wg_array_f32(32);
+    let b_out = b.builtin_x(b.v_wg_id);
+    let lid = b.builtin_x(b.v_lid);
+    let num_sgs = b.load_u32(b.v_num_sgs);
+    let sg_id = b.load_u32(b.v_sg_id);
+    let sg_lid = b.load_u32(b.v_sg_lid);
+    let n = b.pc_u32(0);
+    let eps = b.pc_f32(1);
+    let src_off = b.pc_u32(2);
+    let has_bias = b.pc_u32(3);
+    let b_in = b.op2(OP_IADD, b.t_u32, b_out, src_off);
+    let in_base = b.op2(OP_IMUL, b.t_u32, b_in, n);
+    let out_base = b.op2(OP_IMUL, b.t_u32, b_out, n);
+    let c0 = b.cu32(0); let c1 = b.cu32(1); let c0f = b.cf32(0.0); let c1f = b.cf32(1.0); let c256 = b.cu32(256);
+
+    // Pass 1: mean
+    let v_acc = b.var_f32(c0f);
+    let v_i = b.var_u32(lid);
+    b.while_loop(
+        |b| { let i = b.load_u32(v_i); b.op2(OP_ULESS_THAN, b.t_bool, i, n) },
+        |b| {
+            let i = b.load_u32(v_i);
+            let xi = b.op2(OP_IADD, b.t_u32, in_base, i);
+            let x = b.buf_f32_load(1, xi);
+            let acc = b.load_f32(v_acc);
+            let nxt = b.op2(OP_FADD, b.t_f32, acc, x);
+            b.store(v_acc, nxt);
+            let inext = b.op2(OP_IADD, b.t_u32, i, c256);
+            b.store(v_i, inext);
+        },
+    );
+    let acc_val1 = b.load_f32(v_acc);
+    let sg_sum = b.subgroup_fadd(acc_val1);
+    let is_sg0 = b.op2(OP_IEQUAL, b.t_bool, sg_lid, c0);
+    b.if_then(is_sg0, |b| { b.wg_f32_store(smem, sg_id, sg_sum); });
+    b.barrier();
+
+    let v_tot = b.var_f32(c0f);
+    let v_s = b.var_u32(c0);
+    b.while_loop(
+        |b| { let s = b.load_u32(v_s); b.op2(OP_ULESS_THAN, b.t_bool, s, num_sgs) },
+        |b| {
+            let s = b.load_u32(v_s);
+            let part = b.wg_f32_load(smem, s);
+            let cur = b.load_f32(v_tot);
+            let nxt = b.op2(OP_FADD, b.t_f32, cur, part);
+            b.store(v_tot, nxt);
+            let sn = b.op2(OP_IADD, b.t_u32, s, c1);
+            b.store(v_s, sn);
+        },
+    );
+    let nf = b.utof(n);
+    let tot_sum = b.load_f32(v_tot);
+    let mean = b.op2(OP_FDIV, b.t_f32, tot_sum, nf);
+    b.barrier();
+
+    // Pass 2: variance
+    b.store(v_acc, c0f);
+    b.store(v_i, lid);
+    b.while_loop(
+        |b| { let i = b.load_u32(v_i); b.op2(OP_ULESS_THAN, b.t_bool, i, n) },
+        |b| {
+            let i = b.load_u32(v_i);
+            let xi = b.op2(OP_IADD, b.t_u32, in_base, i);
+            let x = b.buf_f32_load(1, xi);
+            let diff = b.op2(OP_FSUB, b.t_f32, x, mean);
+            let acc = b.load_f32(v_acc);
+            let nxt = b.glsl3(GLSL_FMA, diff, diff, acc);
+            b.store(v_acc, nxt);
+            let inext = b.op2(OP_IADD, b.t_u32, i, c256);
+            b.store(v_i, inext);
+        },
+    );
+    let acc_val2 = b.load_f32(v_acc);
+    let sg_var = b.subgroup_fadd(acc_val2);
+    b.if_then(is_sg0, |b| { b.wg_f32_store(smem, sg_id, sg_var); });
+    b.barrier();
+
+    b.store(v_tot, c0f);
+    b.store(v_s, c0);
+    b.while_loop(
+        |b| { let s = b.load_u32(v_s); b.op2(OP_ULESS_THAN, b.t_bool, s, num_sgs) },
+        |b| {
+            let s = b.load_u32(v_s);
+            let part = b.wg_f32_load(smem, s);
+            let cur = b.load_f32(v_tot);
+            let nxt = b.op2(OP_FADD, b.t_f32, cur, part);
+            b.store(v_tot, nxt);
+            let sn = b.op2(OP_IADD, b.t_u32, s, c1);
+            b.store(v_s, sn);
+        },
+    );
+    let tot_var = b.load_f32(v_tot);
+    let var = b.op2(OP_FDIV, b.t_f32, tot_var, nf);
+    let var_eps = b.op2(OP_FADD, b.t_f32, var, eps);
+    let std = b.glsl1(GLSL_SQRT, var_eps);
+    let inv_std = b.op2(OP_FDIV, b.t_f32, c1f, std);
+    let do_bias = b.op2(OP_INOTEQUAL, b.t_bool, has_bias, c0);
+
+    // Pass 3: normalize + weight + optional bias
+    b.store(v_i, lid);
+    b.while_loop(
+        |b| { let i = b.load_u32(v_i); b.op2(OP_ULESS_THAN, b.t_bool, i, n) },
+        |b| {
+            let i = b.load_u32(v_i);
+            let xi = b.op2(OP_IADD, b.t_u32, in_base, i);
+            let x = b.buf_f32_load(1, xi);
+            let diff = b.op2(OP_FSUB, b.t_f32, x, mean);
+            let norm = b.op2(OP_FMUL, b.t_f32, diff, inv_std);
+            let w = b.buf_bf16_load(2, i);
+            let scaled = b.op2(OP_FMUL, b.t_f32, norm, w);
+            let v_y = b.var_f32(scaled);
+            b.if_then(do_bias, |b| {
+                let bv = b.buf_bf16_load(3, i);
+                let cur = b.load_f32(v_y);
+                let sum = b.op2(OP_FADD, b.t_f32, cur, bv);
+                b.store(v_y, sum);
+            });
+            let y = b.load_f32(v_y);
+            let oi = b.op2(OP_IADD, b.t_u32, out_base, i);
+            b.buf_f32_store(0, oi, y);
+            let inext = b.op2(OP_IADD, b.t_u32, i, c256);
+            b.store(v_i, inext);
+        },
+    );
+    b.finish()
+}
+
 /// 8. Batched ResidualAdd (inout = alpha*inout + beta*addend): grid (ceil(n/256), B, 1); pc: p0=n, p1=alpha, p2=beta
 pub fn emit_spv_residual_add() -> Vec<u32> {
     let mut b = SpvBuilder::new((256, 1, 1), &[(0, BufKind::F32), (1, BufKind::F32)], false);

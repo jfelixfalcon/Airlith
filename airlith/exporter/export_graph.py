@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """
-Airlith v0.6.0 Universal Connected-Side Model Cartridge Exporter (`airlith.graph.v2`)
+Airlith v0.7.0 Universal Connected-Side Model Cartridge & .airpack Exporter (`airlith.graph.v2`)
 
 Reads ANY HuggingFace Transformer checkpoint (config.json + single or multi-shard *.safetensors)
 and emits a declarative, hardware-agnostic, non-Turing-complete `architecture.airgraph` bytecode
-specification using Airlith's universal Tile-IR opset.
+specification (optionally signed with asymmetric Ed25519 or HMAC-SHA256, and optionally packed into
+a pre-quantized page-aligned `.airpack` bundle) using Airlith's universal Tile-IR opset.
 
 Supported open-source model families (zero runtime code changes per model!):
   - Llama 2 / 3 / 3.1 / 3.2 / 3.3, SmolLM, Yi, DeepSeek-V2/V3
-  - Qwen 2 / 2.5 / Qwen 3 (with QK-Norm & head_dim=128)
+  - Qwen 2 / 2.5 / Qwen 3 (with QK-Norm & head_dim=128) + Qwen3-Embedding
   - Mistral / Mixtral
   - Phi-3 / Phi-4 (fused qkv_proj + gate_up_proj via CopySlice)
-  - Google Gemma 2 / Gemma 3 (4-norm +1 offset, attn & final softcap, sliding window, QK-Norm)
+  - Google Gemma 2 / Gemma 3 / EmbeddingGemma (bidirectional encoder)
   - Google Gemma 4 (`E2B`, `E4B` PLE, `26B-A4B` MoE, `31B` Dense: dual head_dim 256+512,
     proportional p-RoPE, cross-layer KV sharing, double-wide MLP, weightless V-norm,
     k_eq_v, Per-Layer Embeddings, layer_scalar, GeGLU, parallel MoE + dense MLP!)
+  - Bidirectional Encoder / Embedding Models: BERT / BGE / RoBERTa / Nomic-Embed
 
-Inside the air-gap, the <7 MB Airlith runtime executes `.airgraph` directly on
-NVIDIA / AMD / Intel GPUs without Python, PyTorch, transformers, or --trust-remote-code.
+Inside the air-gap, the pure-Rust Airlith runtime executes `.airgraph` / `.airpack` directly on
+NVIDIA / AMD / Intel GPUs or SIMD CPUs without Python, PyTorch, transformers, or --trust-remote-code.
 """
 
 import argparse
@@ -26,8 +28,17 @@ import hmac
 import json
 import math
 import os
+import shutil
 import struct
+import subprocess
+import tempfile
 from typing import Any
+
+
+def f32_canonical_hex(val: float) -> str:
+    f = float(val)
+    bits = 0 if f == 0.0 else struct.unpack("<I", struct.pack("<f", f))[0]
+    return f"{bits:08x}"
 
 
 def compute_canonical_ops_sha256(
@@ -39,9 +50,17 @@ def compute_canonical_ops_sha256(
         tag = op["op"]
         if tag == "EmbedLookup":
             lines.append(f"EmbedLookup|{op['out']}|{op['weight']}|{op.get('dim', 0)}")
+        elif tag == "PosEmbedAdd":
+            lines.append(
+                f"PosEmbedAdd|{op['inout']}|{op['pos_weight']}|{op.get('type_weight') or ''}|{op.get('dim', 0)}"
+            )
         elif tag == "FusedRMSNorm":
             lines.append(
                 f"FusedRMSNorm|{op['out']}|{op['in']}|{op.get('weight') or ''}|{op.get('dim', 0)}|{op.get('num_heads', 1)}"
+            )
+        elif tag == "LayerNorm":
+            lines.append(
+                f"LayerNorm|{op['out']}|{op['in']}|{op['weight']}|{op.get('bias') or ''}|{op.get('dim', 0)}"
             )
         elif tag == "TileGEMM":
             lines.append(
@@ -61,6 +80,8 @@ def compute_canonical_ops_sha256(
             lines.append(f"SwiGLU|{op['out']}|{op['gate']}|{op['up']}|{op['size']}")
         elif tag == "GatedAct":
             lines.append(f"GatedAct|{op['out']}|{op['gate']}|{op['up']}|{op['size']}|{op['act']}")
+        elif tag == "ElemAct":
+            lines.append(f"ElemAct|{op['inout']}|{op['size']}|{op['act']}")
         elif tag == "ResidualAdd":
             lines.append(f"ResidualAdd|{op['inout']}|{op['addend']}|{op.get('size', 0)}")
         elif tag == "ElemScale":
@@ -83,6 +104,148 @@ def compute_canonical_ops_sha256(
             )
     payload = ("\n".join(lines) + "\n").encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def compute_canonical_manifest_sha256(cartridge: dict[str, Any]) -> str:
+    """Bit-exact cross-language canonical SHA-256 over metadata, dims, tokens, buffers, artifacts, and ALL op hyperparameters."""
+    lines = [
+        f"MANIFEST_V1|{cartridge['schema']}|{cartridge['model_type']}|{cartridge['weights_file']}|{cartridge['tokenizer_file']}"
+        f"|{cartridge.get('task', 'causal')}|{cartridge.get('pooling') or ''}"
+        f"|{1 if cartridge.get('bidirectional') else 0}|{1 if cartridge.get('normalize_embeddings') else 0}"
+        f"|{cartridge.get('output_buffer') or ''}"
+    ]
+    d = cartridge["dims"]
+    lines.append(
+        f"DIMS|{d['hidden_size']}|{d['intermediate_size']}|{d['num_layers']}|{d['num_heads']}"
+        f"|{d['num_kv_heads']}|{d['head_dim']}|{d['vocab_size']}|{d['max_position_embeddings']}"
+    )
+    t = cartridge["tokens"]
+    eos_s = ",".join(str(x) for x in t.get("eos_ids", []))
+    stop_s = ",".join(str(x) for x in t.get("stop_ids", []))
+    lines.append(
+        f"TOKENS|{t['bos_id']}|{eos_s}|{t.get('im_start_id', 0)}|{t.get('im_end_id', 0)}"
+        f"|{stop_s}|{t.get('chat_template', 'chatml')}|{1 if t.get('add_bos') else 0}"
+    )
+    for k in sorted(cartridge.get("buffers", {}).keys()):
+        lines.append(f"BUF|{k}|{cartridge['buffers'][k]}")
+    for k in sorted(cartridge.get("artifacts_sha256", {}).keys()):
+        lines.append(f"ART|{k}|{cartridge['artifacts_sha256'][k]}")
+    for op in cartridge["ops"]:
+        tag = op["op"]
+        if tag == "EmbedLookup":
+            lines.append(
+                f"EmbedLookup|{op['out']}|{op['weight']}|{op.get('dim', 0)}|{f32_canonical_hex(op.get('scale', 1.0))}"
+            )
+        elif tag == "PosEmbedAdd":
+            lines.append(
+                f"PosEmbedAdd|{op['inout']}|{op['pos_weight']}|{op.get('type_weight') or ''}|{op.get('dim', 0)}"
+            )
+        elif tag == "FusedRMSNorm":
+            lines.append(
+                f"FusedRMSNorm|{op['out']}|{op['in']}|{op.get('weight') or ''}"
+                f"|{f32_canonical_hex(op['eps'])}|{f32_canonical_hex(op.get('weight_offset', 0.0))}"
+                f"|{op.get('dim', 0)}|{op.get('num_heads', 1)}"
+            )
+        elif tag == "LayerNorm":
+            lines.append(
+                f"LayerNorm|{op['out']}|{op['in']}|{op['weight']}|{op.get('bias') or ''}"
+                f"|{f32_canonical_hex(op['eps'])}|{op.get('dim', 0)}"
+            )
+        elif tag == "TileGEMM":
+            lines.append(
+                f"TileGEMM|{op['out']}|{op['in']}|{op['weight']}|{op.get('bias') or ''}|{op['out_dim']}|{op['in_dim']}"
+            )
+        elif tag == "RoPE":
+            lines.append(
+                f"RoPE|{op['inout']}|{op['num_heads']}|{op['head_dim']}"
+                f"|{f32_canonical_hex(op['theta'])}|{op.get('rotary_dim') or op['head_dim']}"
+                f"|{op.get('freq_dim') or op['head_dim']}|{f32_canonical_hex(op.get('rope_factor', 1.0))}"
+            )
+        elif tag == "KVCacheWritePaged":
+            lines.append(f"KVCacheWritePaged|{op['layer']}|{op['k']}|{op['v']}|{op.get('kv_dim', 0)}")
+        elif tag == "PagedAttn":
+            sc_hex = f32_canonical_hex(op["scale"]) if op.get("scale") is not None else ""
+            lines.append(
+                f"PagedAttn|{op['layer']}|{op['out']}|{op['q']}|{op['num_heads']}|{op['num_kv_heads']}"
+                f"|{op['head_dim']}|{sc_hex}|{op.get('sliding_window', 0)}|{f32_canonical_hex(op.get('logit_softcap', 0.0))}"
+            )
+        elif tag == "SwiGLU":
+            lines.append(f"SwiGLU|{op['out']}|{op['gate']}|{op['up']}|{op['size']}")
+        elif tag == "GatedAct":
+            lines.append(f"GatedAct|{op['out']}|{op['gate']}|{op['up']}|{op['size']}|{op['act']}")
+        elif tag == "ElemAct":
+            lines.append(f"ElemAct|{op['inout']}|{op['size']}|{op['act']}")
+        elif tag == "ResidualAdd":
+            lines.append(
+                f"ResidualAdd|{op['inout']}|{op['addend']}|{op.get('size', 0)}"
+                f"|{f32_canonical_hex(op.get('alpha', 1.0))}|{f32_canonical_hex(op.get('beta', 1.0))}"
+            )
+        elif tag == "ElemScale":
+            lines.append(
+                f"ElemScale|{op['inout']}|{op.get('weight') or ''}|{op.get('scalar_weight') or ''}"
+                f"|{f32_canonical_hex(op.get('scale', 1.0))}|{op['size']}"
+            )
+        elif tag == "CopySlice":
+            lines.append(
+                f"CopySlice|{op['out']}|{op['src']}|{op['src_stride']}|{op['src_offset']}|{op['size']}"
+            )
+        elif tag == "LogitSoftcap":
+            lines.append(f"LogitSoftcap|{op['inout']}|{f32_canonical_hex(op['cap'])}|{op['size']}")
+        elif tag == "MoERouter":
+            lines.append(
+                f"MoERouter|{op['scores']}|{op['topk_ids']}|{op['topk_weights']}|{op.get('per_expert_scale') or ''}|{op['num_experts']}|{op['top_k']}|{1 if op.get('norm_topk') else 0}"
+            )
+        elif tag == "MoEExperts":
+            lines.append(
+                f"MoEExperts|{op['out']}|{op['in']}|{op['topk_ids']}|{op['topk_weights']}|{op['gate_up_weight']}|{op['down_weight']}|{op['num_experts']}|{op['top_k']}|{op['hidden_size']}|{op['moe_intermediate']}|{op['act']}"
+            )
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sign_ed25519_openssl(private_key_pem: str, message: bytes) -> str:
+    """Signs raw message bytes using Ed25519 via OpenSSL CLI (zero Python crypto dependencies!)."""
+    with tempfile.NamedTemporaryFile(delete=False) as msg_f, tempfile.NamedTemporaryFile(delete=False) as sig_f:
+        msg_path = msg_f.name
+        sig_path = sig_f.name
+        msg_f.write(message)
+    try:
+        subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-inkey",
+                private_key_pem,
+                "-rawin",
+                "-in",
+                msg_path,
+                "-out",
+                sig_path,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with open(sig_path, "rb") as sf:
+            sig_bytes = sf.read()
+        if len(sig_bytes) != 64:
+            raise ValueError(f"Expected 64-byte Ed25519 signature, got {len(sig_bytes)} bytes")
+        return sig_bytes.hex()
+    finally:
+        for p in (msg_path, sig_path):
+            if os.path.exists(p):
+                os.unlink(p)
 
 
 MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
@@ -255,7 +418,237 @@ def parse_rope_for_layer(
     return theta, rotary_dim, rotary_dim, factor
 
 
-def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = None) -> None:
+def export_bert_encoder(
+    model_dir: str,
+    root_cfg: dict[str, Any],
+    weights_file: str,
+    tensors: dict[str, dict[str, Any]],
+    pooling: str | None,
+    normalize_embeddings: bool,
+) -> dict[str, Any]:
+    """Exports BERT / RoBERTa / BGE / XLM-R bidirectional encoder models to `airlith.graph.v2`."""
+    model_type = str(root_cfg.get("model_type", "bert")).lower()
+    hidden_size = int(root_cfg["hidden_size"])
+    inter_size = int(root_cfg["intermediate_size"])
+    num_layers = int(root_cfg["num_hidden_layers"])
+    num_heads = int(root_cfg["num_attention_heads"])
+    head_dim = hidden_size // num_heads
+    vocab_size = int(root_cfg["vocab_size"])
+    ln_eps = float(root_cfg.get("layer_norm_eps", 1e-12))
+
+    # Detect weight prefix (e.g. `bert.` vs root ``)
+    if "bert.embeddings.word_embeddings.weight" in tensors:
+        pfx = "bert."
+    elif "roberta.embeddings.word_embeddings.weight" in tensors:
+        pfx = "roberta."
+    else:
+        pfx = ""
+
+    def req(name: str) -> str:
+        if name not in tensors:
+            raise KeyError(f"Expected BERT tensor {name!r} not found")
+        return name
+
+    def opt(name: str) -> str | None:
+        return name if name in tensors else None
+
+    buffers = {
+        "x": hidden_size,
+        "q": hidden_size,
+        "k": hidden_size,
+        "v": hidden_size,
+        "attn_out": hidden_size,
+        "o_proj": hidden_size,
+        "mlp_inter": inter_size,
+        "mlp_down": hidden_size,
+    }
+    kv_layers = [
+        {"kv_dim": hidden_size, "head_dim": head_dim, "num_kv_heads": num_heads}
+        for _ in range(num_layers)
+    ]
+
+    ops: list[dict[str, Any]] = [
+        {
+            "op": "EmbedLookup",
+            "out": "x",
+            "weight": req(f"{pfx}embeddings.word_embeddings.weight"),
+            "dim": hidden_size,
+            "scale": 1.0,
+        },
+        {
+            "op": "PosEmbedAdd",
+            "inout": "x",
+            "pos_weight": req(f"{pfx}embeddings.position_embeddings.weight"),
+            "type_weight": opt(f"{pfx}embeddings.token_type_embeddings.weight"),
+            "dim": hidden_size,
+        },
+        {
+            "op": "LayerNorm",
+            "out": "x",
+            "in": "x",
+            "weight": req(f"{pfx}embeddings.LayerNorm.weight"),
+            "bias": opt(f"{pfx}embeddings.LayerNorm.bias"),
+            "eps": ln_eps,
+            "dim": hidden_size,
+        },
+    ]
+
+    attn_scale = 1.0 / math.sqrt(float(head_dim))
+    for layer in range(num_layers):
+        lp = f"{pfx}encoder.layer.{layer}"
+        ops.extend([
+            {
+                "op": "TileGEMM",
+                "out": "q",
+                "in": "x",
+                "weight": req(f"{lp}.attention.self.query.weight"),
+                "bias": opt(f"{lp}.attention.self.query.bias"),
+                "out_dim": hidden_size,
+                "in_dim": hidden_size,
+            },
+            {
+                "op": "TileGEMM",
+                "out": "k",
+                "in": "x",
+                "weight": req(f"{lp}.attention.self.key.weight"),
+                "bias": opt(f"{lp}.attention.self.key.bias"),
+                "out_dim": hidden_size,
+                "in_dim": hidden_size,
+            },
+            {
+                "op": "TileGEMM",
+                "out": "v",
+                "in": "x",
+                "weight": req(f"{lp}.attention.self.value.weight"),
+                "bias": opt(f"{lp}.attention.self.value.bias"),
+                "out_dim": hidden_size,
+                "in_dim": hidden_size,
+            },
+            {
+                "op": "KVCacheWritePaged",
+                "layer": layer,
+                "k": "k",
+                "v": "v",
+                "kv_dim": hidden_size,
+            },
+            {
+                "op": "PagedAttn",
+                "layer": layer,
+                "out": "attn_out",
+                "q": "q",
+                "num_heads": num_heads,
+                "num_kv_heads": num_heads,
+                "head_dim": head_dim,
+                "scale": attn_scale,
+                "sliding_window": 0,
+                "logit_softcap": 0.0,
+            },
+            {
+                "op": "TileGEMM",
+                "out": "o_proj",
+                "in": "attn_out",
+                "weight": req(f"{lp}.attention.output.dense.weight"),
+                "bias": opt(f"{lp}.attention.output.dense.bias"),
+                "out_dim": hidden_size,
+                "in_dim": hidden_size,
+            },
+            {"op": "ResidualAdd", "inout": "x", "addend": "o_proj", "size": hidden_size},
+            {
+                "op": "LayerNorm",
+                "out": "x",
+                "in": "x",
+                "weight": req(f"{lp}.attention.output.LayerNorm.weight"),
+                "bias": opt(f"{lp}.attention.output.LayerNorm.bias"),
+                "eps": ln_eps,
+                "dim": hidden_size,
+            },
+            {
+                "op": "TileGEMM",
+                "out": "mlp_inter",
+                "in": "x",
+                "weight": req(f"{lp}.intermediate.dense.weight"),
+                "bias": opt(f"{lp}.intermediate.dense.bias"),
+                "out_dim": inter_size,
+                "in_dim": hidden_size,
+            },
+            {"op": "ElemAct", "inout": "mlp_inter", "size": inter_size, "act": "gelu_tanh"},
+            {
+                "op": "TileGEMM",
+                "out": "mlp_down",
+                "in": "mlp_inter",
+                "weight": req(f"{lp}.output.dense.weight"),
+                "bias": opt(f"{lp}.output.dense.bias"),
+                "out_dim": hidden_size,
+                "in_dim": inter_size,
+            },
+            {"op": "ResidualAdd", "inout": "x", "addend": "mlp_down", "size": hidden_size},
+            {
+                "op": "LayerNorm",
+                "out": "x",
+                "in": "x",
+                "weight": req(f"{lp}.output.LayerNorm.weight"),
+                "bias": opt(f"{lp}.output.LayerNorm.bias"),
+                "eps": ln_eps,
+                "dim": hidden_size,
+            },
+        ])
+
+    cls_id = int(root_cfg.get("cls_token_id", root_cfg.get("bos_token_id", 101)) or 101)
+    sep_id = int(root_cfg.get("sep_token_id", root_cfg.get("eos_token_id", 102)) or 102)
+    return {
+        "schema": "airlith.graph.v2",
+        "model_type": model_type,
+        "architectures": root_cfg.get("architectures", ["BertModel"]),
+        "weights_file": weights_file,
+        "tokenizer_file": "tokenizer.json",
+        "task": "embedding",
+        "pooling": pooling or "cls",
+        "bidirectional": True,
+        "normalize_embeddings": normalize_embeddings,
+        "output_buffer": "x",
+        "dims": {
+            "hidden_size": hidden_size,
+            "intermediate_size": inter_size,
+            "num_layers": num_layers,
+            "num_heads": num_heads,
+            "num_kv_heads": num_heads,
+            "head_dim": head_dim,
+            "vocab_size": vocab_size,
+            "max_position_embeddings": int(root_cfg.get("max_position_embeddings", 512)),
+            "unique_head_dims": [head_dim],
+            "kv_layers": kv_layers,
+        },
+        "tokens": {
+            "bos_id": cls_id,
+            "eos_ids": [sep_id],
+            "im_start_id": 0,
+            "im_end_id": 0,
+            "stop_ids": [sep_id],
+            "chat_template": "raw",
+            "add_bos": False,
+        },
+        "buffers": buffers,
+        "safety": {
+            "turing_complete": False,
+            "arbitrary_code_execution": False,
+            "verified_tensor_count": len(tensors),
+            "op_count": len(ops),
+        },
+        "ops": ops,
+    }
+
+
+def export_cartridge(
+    model_dir: str,
+    out_path: str,
+    signing_key: str | None = None,
+    ed25519_key: str | None = None,
+    ed25519_kid: str | None = None,
+    hash_artifacts: bool = False,
+    embedding_mode: bool = False,
+    pooling: str | None = None,
+    bidirectional: bool | None = None,
+) -> None:
     cfg_path = os.path.join(model_dir, "config.json")
     with open(cfg_path, "r", encoding="utf-8") as f:
         root_cfg = json.load(f)
@@ -266,6 +659,33 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
     root_type = str(root_cfg.get("model_type", "unknown")).lower()
     text_type = str(text_cfg.get("model_type", root_type)).lower()
     model_type = root_type if root_type in ("gemma4", "gemma3") else text_type
+    archs = [str(a) for a in root_cfg.get("architectures", [])]
+
+    # Auto-detect BERT / RoBERTa / BGE encoder checkpoints
+    if model_type in ("bert", "roberta", "xlm-roberta"):
+        cartridge = export_bert_encoder(
+            model_dir, root_cfg, weights_file, tensors, pooling, normalize_embeddings=True
+        )
+        _finalize_and_write_cartridge(
+            model_dir,
+            out_path,
+            cartridge,
+            signing_key=signing_key,
+            ed25519_key=ed25519_key,
+            ed25519_kid=ed25519_kid,
+            hash_artifacts=hash_artifacts,
+        )
+        return
+
+    # Auto-detect embedding task (Qwen3-Embedding, EmbeddingGemma, etc.)
+    is_embedding = embedding_mode or any(
+        a.endswith("Model") and not a.endswith("ForCausalLM") for a in archs
+    ) or bool(text_cfg.get("use_bidirectional_attention", False))
+    is_bidir = (
+        bidirectional
+        if bidirectional is not None
+        else (bool(text_cfg.get("use_bidirectional_attention", False)) or (is_embedding and model_type in ("gemma3", "gemma3_text", "nomic_bert")))
+    )
 
     is_gemma4 = model_type in ("gemma4", "gemma4_text")
     is_gemma3 = model_type in ("gemma3", "gemma3_text")
@@ -920,20 +1340,20 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
                 "size": hidden_size,
             })
 
-    # 3. Final Norm + LM Head (+ optional Final Logit Softcap)
-    lm_head_w = embed_w if (tie_embeddings or "lm_head.weight" not in tensors) else req("lm_head.weight")
-    ops.extend([
-        {
-            "op": "FusedRMSNorm",
-            "out": "h_norm",
-            "in": "x",
-            "weight": req(f"{prefix}norm.weight"),
-            "eps": rms_eps,
-            "weight_offset": norm_offset,
-            "dim": hidden_size,
-            "num_heads": 1,
-        },
-        {
+    # 3. Final Norm (+ LM Head for causal models; skip LM Head for embedding models!)
+    ops.append({
+        "op": "FusedRMSNorm",
+        "out": "h_norm",
+        "in": "x",
+        "weight": req(f"{prefix}norm.weight"),
+        "eps": rms_eps,
+        "weight_offset": norm_offset,
+        "dim": hidden_size,
+        "num_heads": 1,
+    })
+    if not is_embedding:
+        lm_head_w = embed_w if (tie_embeddings or "lm_head.weight" not in tensors) else req("lm_head.weight")
+        ops.append({
             "op": "TileGEMM",
             "out": "logits",
             "in": "h_norm",
@@ -941,26 +1361,28 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
             "bias": None,
             "out_dim": vocab_size,
             "in_dim": hidden_size,
-        },
-    ])
-    if final_softcap > 0.0:
-        ops.append({
-            "op": "LogitSoftcap",
-            "inout": "logits",
-            "cap": final_softcap,
-            "size": vocab_size,
         })
+        if final_softcap > 0.0:
+            ops.append({
+                "op": "LogitSoftcap",
+                "inout": "logits",
+                "cap": final_softcap,
+                "size": vocab_size,
+            })
 
     template, bos_id, eos_ids, stop_ids, add_bos, im_start_id, im_end_id = detect_chat_template_and_stops(
         model_dir, root_cfg, text_cfg, model_type
     )
 
-    cartridge = {
+    cartridge: dict[str, Any] = {
         "schema": "airlith.graph.v2",
         "model_type": model_type,
         "architectures": root_cfg.get("architectures", []),
         "weights_file": weights_file,
         "tokenizer_file": "tokenizer.json",
+        "task": "embedding" if is_embedding else "causal",
+        "bidirectional": is_bidir,
+        "normalize_embeddings": is_embedding,
         "dims": {
             "hidden_size": hidden_size,
             "intermediate_size": max_inter,
@@ -991,38 +1413,137 @@ def export_cartridge(model_dir: str, out_path: str, signing_key: str | None = No
         },
         "ops": ops,
     }
+    if is_embedding:
+        cartridge["pooling"] = pooling or ("mean" if is_bidir else "last_token")
+        cartridge["output_buffer"] = "h_norm"
+
+    _finalize_and_write_cartridge(
+        model_dir,
+        out_path,
+        cartridge,
+        signing_key=signing_key,
+        ed25519_key=ed25519_key,
+        ed25519_kid=ed25519_kid,
+        hash_artifacts=hash_artifacts,
+    )
+
+
+def _finalize_and_write_cartridge(
+    model_dir: str,
+    out_path: str,
+    cartridge: dict[str, Any],
+    signing_key: str | None = None,
+    ed25519_key: str | None = None,
+    ed25519_kid: str | None = None,
+    hash_artifacts: bool = False,
+) -> None:
+    if hash_artifacts:
+        artifacts: dict[str, str] = {}
+        tok_p = os.path.join(model_dir, cartridge["tokenizer_file"])
+        if os.path.isfile(tok_p):
+            artifacts[cartridge["tokenizer_file"]] = sha256_file(tok_p)
+        wf = cartridge["weights_file"]
+        wf_p = os.path.join(model_dir, wf)
+        if os.path.isfile(wf_p):
+            artifacts[wf] = sha256_file(wf_p)
+        cartridge["artifacts_sha256"] = artifacts
 
     raw = json.dumps(cartridge, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()
-    ops_sha = compute_canonical_ops_sha256("airlith.graph.v2", model_type, weights_file, ops)
+    ops_sha = compute_canonical_ops_sha256(
+        cartridge["schema"], cartridge["model_type"], cartridge["weights_file"], cartridge["ops"]
+    )
+    manifest_sha = compute_canonical_manifest_sha256(cartridge)
     cartridge["graph_sha256"] = digest
     cartridge["ops_sha256"] = ops_sha
+    cartridge["manifest_sha256"] = manifest_sha
+
     sign_key = signing_key or os.environ.get("AIRLITH_SIGNING_KEY")
     if sign_key:
         sig = hmac.new(sign_key.encode("utf-8"), ops_sha.encode("utf-8"), hashlib.sha256).hexdigest()
         cartridge["signature_hmac_sha256"] = sig
-    final_raw = json.dumps(cartridge, indent=2).encode("utf-8")
 
+    ed_key = ed25519_key or os.environ.get("AIRLITH_ED25519_PRIVATE_KEY")
+    if ed_key:
+        ed_sig = sign_ed25519_openssl(ed_key, manifest_sha.encode("utf-8"))
+        entry: dict[str, Any] = {"sig": ed_sig}
+        if ed25519_kid:
+            entry["kid"] = ed25519_kid
+        cartridge["signatures_ed25519"] = [entry]
+
+    final_raw = json.dumps(cartridge, indent=2).encode("utf-8")
     with open(out_path, "wb") as f:
         f.write(final_raw)
 
+    badges = []
+    if sign_key:
+        badges.append("HMAC-SIGNED")
+    if ed_key:
+        badges.append(f"ED25519-SIGNED({ed25519_kid or 'default'})")
+    badge_str = f" [{' + '.join(badges)}]" if badges else ""
+    d = cartridge["dims"]
+    t = cartridge["tokens"]
     print(f"Exported Airlith v2 Executable Model Cartridge: {out_path}")
-    print(f"  Model:        {model_type} ({root_cfg.get('architectures')})")
-    print(f"  Template:     {template} (add_bos={add_bos}, bos={bos_id}, stops={stop_ids})")
-    print(f"  Head Dims:    {sorted(unique_head_dims_set)} | KV Pools: {len(kv_layers)}/{num_layers} layers | PLE={has_ple} | MoE={enable_moe}")
-    print(f"  Tile-IR Ops:  {len(ops)} declarative ops (non-Turing-complete)")
+    print(f"  Model:        {cartridge['model_type']} (task={cartridge.get('task', 'causal')}, bidir={cartridge.get('bidirectional', False)}, {cartridge['architectures']})")
+    print(f"  Template:     {t['chat_template']} (add_bos={t['add_bos']}, bos={t['bos_id']}, stops={t['stop_ids']})")
+    print(f"  Head Dims:    {d['unique_head_dims']} | KV Pools: {len(d['kv_layers'])}/{d['num_layers']} layers")
+    print(f"  Tile-IR Ops:  {len(cartridge['ops'])} declarative ops (non-Turing-complete)")
     print(f"  Size:         {len(final_raw):,} bytes ({len(final_raw)/1024:.1f} KiB)")
-    print(f"  Graph SHA256: {digest[:16]} | Ops SHA256: {ops_sha[:16]}" + (" [HMAC-SIGNED]" if sign_key else ""))
+    print(f"  Manifest:     {manifest_sha[:16]} | Ops SHA256: {ops_sha[:16]}{badge_str}")
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Export any HuggingFace checkpoint into a Airlith .airgraph v2 cartridge.")
+    p = argparse.ArgumentParser(description="Export any HuggingFace checkpoint into an Airlith .airgraph v2 cartridge or .airpack bundle.")
     p.add_argument("--model-dir", required=True)
     p.add_argument("--out", default=None)
-    p.add_argument("--signing-key", default=None, help="Optional HMAC-SHA256 signing key for air-gap cartridge verification")
+    p.add_argument("--signing-key", default=None, help="Optional HMAC-SHA256 signing key")
+    p.add_argument("--ed25519-key", default=None, help="Optional Ed25519 PKCS#8 PEM private key path (offline signing)")
+    p.add_argument("--key-id", default=None, help="Optional Ed25519 key identifier (kid) for multi-key rotation")
+    p.add_argument("--hash-artifacts", action="store_true", help="Include SHA-256 digests of tokenizer.json and weights in signed manifest")
+    p.add_argument("--embedding", action="store_true", help="Export as an embedding cartridge (no lm_head; enables /v1/embeddings)")
+    p.add_argument("--pooling", choices=["last_token", "mean", "cls"], default=None)
+    p.add_argument("--bidirectional", action="store_true", default=None, help="Enable bidirectional encoder attention")
+    p.add_argument("--pack-airpack", default=None, help="Optionally pre-quantize and emit a signed self-contained .airpack bundle via airlith-server --pack")
+    p.add_argument("--pack-quant", choices=["int4", "bf16"], default="int4")
+    p.add_argument("--airlith-bin", default=None, help="Path to airlith-server binary for --pack-airpack")
     args = p.parse_args()
     out = args.out or os.path.join(args.model_dir, "architecture.airgraph")
-    export_cartridge(args.model_dir, out, args.signing_key)
+    export_cartridge(
+        args.model_dir,
+        out,
+        signing_key=args.signing_key,
+        ed25519_key=args.ed25519_key,
+        ed25519_kid=args.key_id,
+        hash_artifacts=args.hash_artifacts,
+        embedding_mode=args.embedding,
+        pooling=args.pooling,
+        bidirectional=args.bidirectional,
+    )
+    if args.pack_airpack:
+        bin_path = args.airlith_bin or shutil.which("airlith-server")
+        if not bin_path:
+            repo_bin = os.path.join(os.path.dirname(__file__), "..", "runtime", "target", "release", "airlith-server")
+            if os.path.isfile(repo_bin):
+                bin_path = repo_bin
+        if not bin_path:
+            raise FileNotFoundError("--pack-airpack requires `airlith-server` in PATH or --airlith-bin")
+        cmd = [
+            bin_path,
+            "--pack",
+            "--model",
+            args.model_dir,
+            "--out",
+            args.pack_airpack,
+            "--quant",
+            args.pack_quant,
+        ]
+        if args.signing_key:
+            cmd.extend(["--signing-key", args.signing_key])
+        if args.ed25519_key:
+            cmd.extend(["--ed25519-key", args.ed25519_key])
+        if args.key_id:
+            cmd.extend(["--key-id", args.key_id])
+        subprocess.run(cmd, check=True)
 
 
 if __name__ == "__main__":

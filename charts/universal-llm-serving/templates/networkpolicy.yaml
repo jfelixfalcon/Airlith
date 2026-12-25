@@ -25,4 +25,13 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.allowRegistryPort }}
+    {{- if .Values.networkPolicy.allowOtlpCIDR }}
+    # Optional in-cluster OTel Collector OTLP/HTTP egress
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.allowOtlpCIDR }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.allowOtlpPort | default 4318 }}
+    {{- end }}
 {{- end }}

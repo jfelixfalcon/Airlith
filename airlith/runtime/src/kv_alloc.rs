@@ -1,11 +1,10 @@
-//! Dynamic Global PagedAttention Block Allocator + Copy-on-Write Radix Prefix Cache (v0.6.0).
+//! Dynamic Global PagedAttention Block Allocator + Copy-on-Write Radix Prefix Cache (v0.7.0).
 //!
-//! Replaces static per-slot KV reservations with:
-//!   - A global pool of physical KV blocks (`KV_BLOCK_SIZE = 16` tokens/block, BF16 packed)
-//!   - Block-chained prefix hashing (`hash(parent_hash, tokens[0..16])`, identical to vLLM APC / RadixAttention)
-//!   - True Copy-on-Write sharing: concurrent requests sharing a system/few-shot prompt point to
-//!     the EXACT SAME physical block IDs (`ref_count > 1`), zero duplicate KV VRAM!
-//!   - LRU eviction of unreferenced (`ref_count == 0`) cached prefix blocks when pool pressure rises.
+//! - Global pool of physical KV blocks (`KV_BLOCK_SIZE = 16` tokens/block, BF16 packed)
+//! - Block-chained prefix hashing (`hash(parent_hash, tokens[0..16])`)
+//! - True Copy-on-Write sharing (`ref_count > 1`)
+//! - Bounded prefix pinning (`prompt_cache_key` / admin pin) capped at `max_pinned_blocks`
+//!   (default 35% of pool) so SOC schema prompts survive burst traffic without DoS starvation!
 
 use std::collections::HashMap;
 
@@ -16,6 +15,8 @@ struct PhysBlock {
     ref_count: u32,
     hash: Option<u64>,
     last_used_tick: u64,
+    pinned_key: Option<String>,
+    pinned_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -24,12 +25,12 @@ pub struct KvPoolStats {
     pub total_blocks: usize,
     pub active_blocks: usize,
     pub cached_blocks: usize,
+    pub pinned_blocks: usize,
     pub free_blocks: usize,
     pub shared_refs: usize,
 }
 
 pub fn hash_token_block(parent_hash: u64, tokens: &[u32]) -> u64 {
-    // 64-bit FNV-1a + Murmur3 finalizer mixing parent chain hash and all 16 tokens
     let mut h = parent_hash ^ 0xcbf29ce484222325u64;
     for &t in tokens {
         h ^= t as u64;
@@ -48,10 +49,21 @@ pub struct RadixBlockAllocator {
     hash_to_block: HashMap<u64, u32>,
     tick: u64,
     prefix_cache_enabled: bool,
+    max_pinned_blocks: usize,
+    pinned_count: usize,
 }
 
 impl RadixBlockAllocator {
+    #[allow(dead_code)]
     pub fn new(total_blocks: usize, prefix_cache_enabled: bool) -> Self {
+        Self::with_pin_budget(total_blocks, prefix_cache_enabled, (total_blocks * 35) / 100)
+    }
+
+    pub fn with_pin_budget(
+        total_blocks: usize,
+        prefix_cache_enabled: bool,
+        max_pinned_blocks: usize,
+    ) -> Self {
         let mut blocks = Vec::with_capacity(total_blocks);
         let mut free_list = Vec::with_capacity(total_blocks);
         for i in 0..total_blocks {
@@ -59,8 +71,9 @@ impl RadixBlockAllocator {
                 ref_count: 0,
                 hash: None,
                 last_used_tick: 0,
+                pinned_key: None,
+                pinned_tick: 0,
             });
-            // Reversed order continues proving non-contiguous physical PagedAttention indexing!
             free_list.push((total_blocks - 1 - i) as u32);
         }
         Self {
@@ -69,17 +82,17 @@ impl RadixBlockAllocator {
             hash_to_block: HashMap::new(),
             tick: 1,
             prefix_cache_enabled,
+            max_pinned_blocks: max_pinned_blocks.min(total_blocks),
+            pinned_count: 0,
         }
     }
 
     /// Matches the longest chain of full 16-token cached prefix blocks for `tokens`,
     /// leaving at least 1 trailing token un-cached so the model runs a forward pass for logits.
-    /// Increments `ref_count` on every matched physical block (CoW shared across concurrent slots!).
     pub fn match_prefix(&mut self, tokens: &[u32]) -> (Vec<u32>, usize, u64) {
         if !self.prefix_cache_enabled || tokens.len() <= KV_BLOCK_SIZE {
             return (Vec::new(), 0, 0);
         }
-        // Leave at least 1 token to evaluate through the head
         let max_cached_tokens = tokens.len() - 1;
         let full_blocks = max_cached_tokens / KV_BLOCK_SIZE;
         let mut matched = Vec::with_capacity(full_blocks);
@@ -94,6 +107,9 @@ impl RadixBlockAllocator {
                 let blk = &mut self.blocks[phys_id as usize];
                 blk.ref_count += 1;
                 blk.last_used_tick = now;
+                if blk.pinned_key.is_some() {
+                    blk.pinned_tick = now;
+                }
                 matched.push(phys_id);
                 parent_hash = h;
             } else {
@@ -102,6 +118,65 @@ impl RadixBlockAllocator {
         }
         let reused_tokens = matched.len() * KV_BLOCK_SIZE;
         (matched, reused_tokens, parent_hash)
+    }
+
+    /// Pins a chain of sealed prefix blocks under `key`, respecting `max_pinned_blocks`
+    /// by demoting the oldest LRU pinned block(s) when the cap is reached.
+    pub fn pin_blocks(&mut self, block_ids: &[u32], key: &str) -> usize {
+        if !self.prefix_cache_enabled || self.max_pinned_blocks == 0 || key.is_empty() {
+            return 0;
+        }
+        self.tick += 1;
+        let now = self.tick;
+        let mut newly_pinned = 0usize;
+
+        for &pid in block_ids {
+            let idx = pid as usize;
+            if idx >= self.blocks.len() || self.blocks[idx].hash.is_none() {
+                continue;
+            }
+            if self.blocks[idx].pinned_key.is_some() {
+                self.blocks[idx].pinned_tick = now;
+                continue;
+            }
+            // Enforce hard pin budget via pin-tier LRU demotion!
+            while self.pinned_count >= self.max_pinned_blocks {
+                let mut oldest_idx: Option<usize> = None;
+                let mut oldest_tick = u64::MAX;
+                for (i, b) in self.blocks.iter().enumerate() {
+                    if b.pinned_key.is_some() && b.pinned_tick < oldest_tick {
+                        oldest_tick = b.pinned_tick;
+                        oldest_idx = Some(i);
+                    }
+                }
+                if let Some(oi) = oldest_idx {
+                    self.blocks[oi].pinned_key = None;
+                    self.pinned_count = self.pinned_count.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+            if self.pinned_count < self.max_pinned_blocks {
+                self.blocks[idx].pinned_key = Some(key.to_string());
+                self.blocks[idx].pinned_tick = now;
+                self.pinned_count += 1;
+                newly_pinned += 1;
+            }
+        }
+        newly_pinned
+    }
+
+    /// Unpins all blocks tagged with `key` (returns count of blocks unpinned).
+    pub fn unpin_key(&mut self, key: &str) -> usize {
+        let mut count = 0usize;
+        for b in &mut self.blocks {
+            if b.pinned_key.as_deref() == Some(key) {
+                b.pinned_key = None;
+                self.pinned_count = self.pinned_count.saturating_sub(1);
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Returns how many blocks are currently allocatable (free + evictable cached blocks).
@@ -114,7 +189,8 @@ impl RadixBlockAllocator {
         self.free_list.len() + evictable
     }
 
-    /// Allocates 1 private physical block (`ref_count = 1`), evicting the oldest LRU cached block if needed.
+    /// Allocates 1 private physical block (`ref_count = 1`).
+    /// Eviction priority: 1) free list -> 2) LRU unpinned cached block -> 3) emergency LRU pinned block.
     pub fn alloc_block(&mut self) -> Option<u32> {
         self.tick += 1;
         let now = self.tick;
@@ -122,34 +198,47 @@ impl RadixBlockAllocator {
             let b = &mut self.blocks[pid as usize];
             b.ref_count = 1;
             b.hash = None;
+            b.pinned_key = None;
             b.last_used_tick = now;
             return Some(pid);
         }
-        // Evict LRU cached block with ref_count == 0
-        let mut best_pid: Option<u32> = None;
-        let mut best_tick = u64::MAX;
+
+        // First try to evict oldest LRU UNPINNED cached block with ref_count == 0
+        let mut best_unpinned: Option<u32> = None;
+        let mut best_unpinned_tick = u64::MAX;
+        let mut best_pinned: Option<u32> = None;
+        let mut best_pinned_tick = u64::MAX;
+
         for (idx, blk) in self.blocks.iter().enumerate() {
-            if blk.ref_count == 0 && blk.hash.is_some() && blk.last_used_tick < best_tick {
-                best_tick = blk.last_used_tick;
-                best_pid = Some(idx as u32);
-            }
-        }
-        if let Some(pid) = best_pid {
-            let blk = &mut self.blocks[pid as usize];
-            if let Some(old_h) = blk.hash.take() {
-                if self.hash_to_block.get(&old_h) == Some(&pid) {
-                    self.hash_to_block.remove(&old_h);
+            if blk.ref_count == 0 && blk.hash.is_some() {
+                if blk.pinned_key.is_none() {
+                    if blk.last_used_tick < best_unpinned_tick {
+                        best_unpinned_tick = blk.last_used_tick;
+                        best_unpinned = Some(idx as u32);
+                    }
+                } else if blk.pinned_tick < best_pinned_tick {
+                    best_pinned_tick = blk.pinned_tick;
+                    best_pinned = Some(idx as u32);
                 }
             }
-            blk.ref_count = 1;
-            blk.last_used_tick = now;
-            return Some(pid);
         }
-        None
+
+        let victim = best_unpinned.or(best_pinned)?;
+        let blk = &mut self.blocks[victim as usize];
+        if let Some(old_h) = blk.hash.take() {
+            if self.hash_to_block.get(&old_h) == Some(&victim) {
+                self.hash_to_block.remove(&old_h);
+            }
+        }
+        if blk.pinned_key.take().is_some() {
+            self.pinned_count = self.pinned_count.saturating_sub(1);
+        }
+        blk.ref_count = 1;
+        blk.last_used_tick = now;
+        Some(victim)
     }
 
     /// Seals a newly filled 16-token block into the global Radix prefix cache.
-    /// If another identical block was already sealed, deduplicates and frees the duplicate!
     pub fn seal_full_block(&mut self, phys_id: u32, parent_hash: u64, tokens_16: &[u32]) -> (u32, u64) {
         if !self.prefix_cache_enabled || tokens_16.len() != KV_BLOCK_SIZE {
             return (phys_id, parent_hash);
@@ -159,7 +248,6 @@ impl RadixBlockAllocator {
         let now = self.tick;
         if let Some(&existing_pid) = self.hash_to_block.get(&h) {
             if existing_pid != phys_id {
-                // Deduplicate: switch caller to existing canonical block and free our private duplicate!
                 self.blocks[existing_pid as usize].ref_count += 1;
                 self.blocks[existing_pid as usize].last_used_tick = now;
                 self.release_one(phys_id);
@@ -186,6 +274,9 @@ impl RadixBlockAllocator {
                     if self.hash_to_block.get(&h) == Some(&pid) {
                         self.hash_to_block.remove(&h);
                     }
+                }
+                if blk.pinned_key.take().is_some() {
+                    self.pinned_count = self.pinned_count.saturating_sub(1);
                 }
                 self.free_list.push(pid);
             }
@@ -216,6 +307,7 @@ impl RadixBlockAllocator {
             total_blocks: self.blocks.len(),
             active_blocks: active,
             cached_blocks: cached,
+            pinned_blocks: self.pinned_count,
             free_blocks: self.free_list.len(),
             shared_refs,
         }
@@ -229,22 +321,19 @@ mod tests {
     #[test]
     fn radix_cow_prefix_sharing_and_lru_eviction() {
         let mut alloc = RadixBlockAllocator::new(4, true);
-        let prompt: Vec<u32> = (10..43).collect(); // 33 tokens -> 2 full reusable blocks (32 tok) + 1 final token
+        let prompt: Vec<u32> = (10..43).collect();
 
-        // First sequence allocates 2 blocks and seals them
         let b0 = alloc.alloc_block().unwrap();
         let b1 = alloc.alloc_block().unwrap();
         let (c0, h0) = alloc.seal_full_block(b0, 0, &prompt[0..16]);
         let (c1, _h1) = alloc.seal_full_block(b1, h0, &prompt[16..32]);
         assert_eq!((c0, c1), (b0, b1));
 
-        // 32-token exact match leaves >=1 final token for logits generation (reuses 1 block = 16 tok)
         let (short_matched, short_reused, _) = alloc.match_prefix(&prompt[..32]);
         assert_eq!(short_matched, vec![b0]);
         assert_eq!(short_reused, 16);
         alloc.release_blocks(&short_matched);
 
-        // Concurrent 33-token sequence shares BOTH physical blocks (CoW ref_count=2!)
         let (matched, reused_toks, _) = alloc.match_prefix(&prompt);
         assert_eq!(matched, vec![b0, b1]);
         assert_eq!(reused_toks, 32);
@@ -254,17 +343,57 @@ mod tests {
         assert_eq!(st.shared_refs, 2);
         assert_eq!(st.free_blocks, 2);
 
-        // Release both sequences -> blocks remain cached for future reuse, evictable under pressure
         alloc.release_blocks(&[b0, b1]);
         alloc.release_blocks(&matched);
         assert_eq!(alloc.stats().cached_blocks, 2);
 
-        // Allocate all 4 blocks -> LRU evicts the 2 cached blocks cleanly
         let mut fresh = Vec::new();
         for _ in 0..4 {
             fresh.push(alloc.alloc_block().unwrap());
         }
         assert!(alloc.alloc_block().is_none());
         alloc.release_blocks(&fresh);
+    }
+
+    #[test]
+    fn pinned_prefix_survives_burst_eviction_and_respects_budget_cap() {
+        // Pool of 4 blocks, pin budget = 2 blocks
+        let mut alloc = RadixBlockAllocator::with_pin_budget(4, true, 2);
+        let p_soc: Vec<u32> = (100..133).collect(); // 2 full blocks (pinned)
+        let p_tmp: Vec<u32> = (200..233).collect(); // 2 full blocks (unpinned)
+
+        let s0 = alloc.alloc_block().unwrap();
+        let s1 = alloc.alloc_block().unwrap();
+        let (_, hs0) = alloc.seal_full_block(s0, 0, &p_soc[0..16]);
+        alloc.seal_full_block(s1, hs0, &p_soc[16..32]);
+        assert_eq!(alloc.pin_blocks(&[s0, s1], "soc-schema"), 2);
+        alloc.release_blocks(&[s0, s1]);
+
+        let t0 = alloc.alloc_block().unwrap();
+        let t1 = alloc.alloc_block().unwrap();
+        let (_, ht0) = alloc.seal_full_block(t0, 0, &p_tmp[0..16]);
+        alloc.seal_full_block(t1, ht0, &p_tmp[16..32]);
+        alloc.release_blocks(&[t0, t1]);
+
+        // Burst allocates 2 new blocks: MUST evict unpinned t0 & t1, keeping older pinned s0 & s1 intact!
+        let n0 = alloc.alloc_block().unwrap();
+        let n1 = alloc.alloc_block().unwrap();
+        assert!(n0 == t0 || n0 == t1);
+        assert!(n1 == t0 || n1 == t1);
+        alloc.release_blocks(&[n0, n1]);
+
+        let (matched, reused, _) = alloc.match_prefix(&p_soc);
+        assert_eq!(reused, 32);
+        alloc.release_blocks(&matched);
+
+        // Pinning a second key respects cap=2 by demoting older pinned blocks rather than starving pool
+        let p_new: Vec<u32> = (300..333).collect();
+        let k0 = alloc.alloc_block().unwrap();
+        let k1 = alloc.alloc_block().unwrap();
+        let (_, hk0) = alloc.seal_full_block(k0, 0, &p_new[0..16]);
+        alloc.seal_full_block(k1, hk0, &p_new[16..32]);
+        alloc.pin_blocks(&[k0, k1], "yara-docs");
+        assert_eq!(alloc.stats().pinned_blocks, 2);
+        alloc.release_blocks(&[k0, k1]);
     }
 }

@@ -16,6 +16,7 @@ airlith/runtime/target/
 *.safetensors
 *.gguf
 *.tq4
+*.airpack
 *.spv
 *.ptx
 *.bin

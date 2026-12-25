@@ -1,0 +1,40 @@
+# Option 2D (CPU-Only Nodes / CI / Dev Laptops — Pure-Rust SIMD AVX-512 / AVX2 / NEON)
+# Uses the exact same ~7.4 MB FROM scratch slim Airlith image with zero GPU drivers required!
+engine:
+  profile: "airlith"
+  image:
+    repository: "ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk"
+    tag: "v0.7.0"
+  port: 8090
+  vllm:
+    maxModelLen: 2048
+  extraArgs:
+    - "--backend"
+    - "cpu"
+    - "--max-batch-size"
+    - "4"
+
+model:
+  path: "/models/Qwen2.5-0.5B-Instruct"
+  servedName: "qwen2.5-0.5b"
+
+jitCache:
+  enabled: false
+
+hardware:
+  vendor: "cpu"
+  resourceName: ""
+  gpuCount: 0
+  shmSize: "512Mi"
+
+resources:
+  requests:
+    cpu: "2"
+    memory: "2Gi"
+  limits:
+    cpu: "8"
+    memory: "8Gi"
+
+terminationGracePeriodSeconds: 30
+metrics:
+  enabled: true
