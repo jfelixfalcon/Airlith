@@ -8,6 +8,7 @@
 //! - Fast two-stage masking: checks top-256 highest-logit tokens first (<0.15 ms) and only
 //!   scans the full vocabulary if needed -> 100% mathematically guaranteed valid JSON Schema!
 
+use crate::grammar::{ByteSet, EbnfGrammar, RegexDfa};
 use crate::tokenizer::BpeTokenizer;
 use serde_json::Value;
 
@@ -75,6 +76,7 @@ pub enum SchemaNode {
     },
     String {
         max_len: usize,
+        pattern: Option<String>,
     },
     Integer,
     Number,
@@ -126,7 +128,7 @@ impl SchemaNode {
                     }
                 } else {
                     for k in &req {
-                        fields.push((k.clone(), SchemaNode::String { max_len: 160 }));
+                        fields.push((k.clone(), SchemaNode::String { max_len: 160, pattern: None }));
                     }
                 }
                 SchemaNode::Object { fields }
@@ -139,7 +141,7 @@ impl SchemaNode {
                 let items = v
                     .get("items")
                     .map(SchemaNode::from_json_schema)
-                    .unwrap_or(SchemaNode::String { max_len: 80 });
+                    .unwrap_or(SchemaNode::String { max_len: 80, pattern: None });
                 let max_items = v
                     .get("maxItems")
                     .and_then(|m| m.as_u64())
@@ -154,8 +156,13 @@ impl SchemaNode {
                     .get("maxLength")
                     .and_then(|m| m.as_u64())
                     .unwrap_or(180) as usize;
+                let pattern = v
+                    .get("pattern")
+                    .and_then(|p| p.as_str())
+                    .map(|s| s.to_string());
                 SchemaNode::String {
                     max_len: max_len.clamp(8, 512),
+                    pattern,
                 }
             }
         }
@@ -177,6 +184,7 @@ enum Frame {
         escaped: bool,
         len: usize,
         max_len: usize,
+        pattern_dfa: Option<Box<RegexDfa>>,
     },
     Number {
         allow_float: bool,
@@ -222,12 +230,19 @@ impl JsonSchemaFsm {
                 idx: 0,
                 stage: 0,
             }),
-            SchemaNode::String { max_len } => self.stack.push(Frame::String {
-                started: false,
-                escaped: false,
-                len: 0,
-                max_len,
-            }),
+            SchemaNode::String { max_len, pattern } => {
+                let pattern_dfa = pattern
+                    .as_deref()
+                    .and_then(|p| RegexDfa::compile(p).ok())
+                    .map(Box::new);
+                self.stack.push(Frame::String {
+                    started: false,
+                    escaped: false,
+                    len: 0,
+                    max_len,
+                    pattern_dfa,
+                });
+            }
             SchemaNode::Integer => self.stack.push(Frame::Number {
                 allow_float: false,
                 state: 0,
@@ -312,6 +327,7 @@ impl JsonSchemaFsm {
                     escaped,
                     len,
                     max_len,
+                    pattern_dfa,
                 } => {
                     if !*started {
                         if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
@@ -332,6 +348,11 @@ impl JsonSchemaFsm {
                         return false;
                     }
                     if b == b'"' {
+                        if let Some(dfa) = pattern_dfa.as_ref() {
+                            if !dfa.is_complete() {
+                                return false;
+                            }
+                        }
                         self.stack.pop();
                         return true;
                     }
@@ -339,11 +360,24 @@ impl JsonSchemaFsm {
                         return false;
                     }
                     if b == b'\\' {
+                        if pattern_dfa.is_some() {
+                            return false;
+                        }
                         *escaped = true;
                         return true;
                     }
                     if b < 0x20 {
                         return false;
+                    }
+                    if let Some(dfa) = pattern_dfa.as_mut() {
+                        let s_byte = [b];
+                        let Ok(ch_str) = std::str::from_utf8(&s_byte) else {
+                            return false;
+                        };
+                        if !dfa.can_accept(ch_str) {
+                            return false;
+                        }
+                        dfa.advance(ch_str);
                     }
                     *len += 1;
                     return true;
@@ -563,13 +597,77 @@ impl JsonSchemaFsm {
     }
 }
 
+/// Unified token-level constrained decoding engine (JSON Schema FSM, Regex DFA, or EBNF/GBNF Grammar).
+#[derive(Debug, Clone)]
+pub enum TokenConstraint {
+    JsonSchema(JsonSchemaFsm),
+    Regex(RegexDfa),
+    Ebnf(EbnfGrammar),
+}
+
+impl TokenConstraint {
+    pub fn from_json_schema(schema: &Value) -> Self {
+        Self::JsonSchema(JsonSchemaFsm::new(schema))
+    }
+
+    pub fn from_regex(pattern: &str) -> Result<Self, String> {
+        Ok(Self::Regex(RegexDfa::compile(pattern)?))
+    }
+
+    pub fn from_ebnf(grammar: &str) -> Result<Self, String> {
+        Ok(Self::Ebnf(EbnfGrammar::compile(grammar)?))
+    }
+
+    pub fn is_complete(&self) -> bool {
+        match self {
+            Self::JsonSchema(f) => f.is_complete(),
+            Self::Regex(r) => r.is_complete(),
+            Self::Ebnf(e) => e.is_complete(),
+        }
+    }
+
+    /// True if no further non-EOS characters can be accepted (stop generation immediately).
+    pub fn is_terminal_complete(&self) -> bool {
+        match self {
+            Self::JsonSchema(f) => f.is_complete(),
+            Self::Regex(r) => r.is_terminal_complete(),
+            Self::Ebnf(e) => e.is_terminal_complete(),
+        }
+    }
+
+    pub fn allowed_first_bytes(&self) -> Option<ByteSet> {
+        match self {
+            Self::JsonSchema(_) => None,
+            Self::Regex(r) => Some(r.allowed_first_bytes()),
+            Self::Ebnf(e) => Some(e.allowed_first_bytes()),
+        }
+    }
+
+    pub fn can_accept(&self, piece: &str) -> bool {
+        match self {
+            Self::JsonSchema(f) => f.can_accept(piece),
+            Self::Regex(r) => r.can_accept(piece),
+            Self::Ebnf(e) => e.can_accept(piece),
+        }
+    }
+
+    pub fn advance(&mut self, piece: &str) {
+        match self {
+            Self::JsonSchema(f) => f.advance(piece),
+            Self::Regex(r) => r.advance(piece),
+            Self::Ebnf(e) => e.advance(piece),
+        }
+    }
+}
+
 /// Samples the next token from FP32 `logits` using `params`, optional `seen_tokens`,
-/// and optional token-level `JsonSchemaFsm` logit masking.
+/// and optional token-level `TokenConstraint` (JSON Schema / Regex / EBNF) logit masking.
 pub fn sample_next_token(
     logits: &[f32],
     params: &mut SamplingParams,
     seen_tokens: &[u32],
-    fsm: Option<&JsonSchemaFsm>,
+    constraint: Option<&TokenConstraint>,
+    stop_token_ids: &[u32],
     tokenizer: &BpeTokenizer,
 ) -> u32 {
     let vocab = logits.len();
@@ -600,9 +698,26 @@ pub fn sample_next_token(
         }
     }
 
-    // 2. Gather candidate tokens (fast top-256 shortlist when JSON FSM is active, full fallback if needed)
-    let mut cands: Vec<(u32, f32)> = if let Some(fsm) = fsm {
-        // Fast stage: find top-256 highest-logit tokens first (partial selection)
+    // 2. Gather candidate tokens (fast top-256 shortlist + first-byte bitmask pre-filter for Regex/EBNF!)
+    let mut cands: Vec<(u32, f32)> = if let Some(con) = constraint {
+        let allow_eos = con.is_complete();
+        let first_mask = con.allowed_first_bytes();
+        let accepts_token = |tid: u32| -> bool {
+            if allow_eos && stop_token_ids.contains(&tid) {
+                return true;
+            }
+            let piece = tokenizer.decode_token(tid);
+            if piece.is_empty() {
+                return false;
+            }
+            if let Some(ref mask) = first_mask {
+                if !mask.contains(piece.as_bytes()[0]) {
+                    return false;
+                }
+            }
+            con.can_accept(&piece)
+        };
+
         let k_fast = 256usize.min(vocab);
         let mut idx_scores: Vec<(u32, f32)> = scores
             .iter()
@@ -618,16 +733,14 @@ pub fn sample_next_token(
 
         let mut valid: Vec<(u32, f32)> = Vec::with_capacity(64);
         for &(tid, sc) in &idx_scores[..k_fast] {
-            let piece = tokenizer.decode_token(tid);
-            if fsm.can_accept(&piece) {
+            if accepts_token(tid) {
                 valid.push((tid, sc));
             }
         }
         if valid.is_empty() {
-            // Full vocab fallback: guaranteed to find valid structural tokens (e.g. `true`, `{`, `,`, `}`)
+            // Full vocab fallback (first-byte bitmask rejects ~95%+ of 151K-262K vocab in O(1)!)
             for &(tid, sc) in &idx_scores[k_fast..] {
-                let piece = tokenizer.decode_token(tid);
-                if fsm.can_accept(&piece) {
+                if accepts_token(tid) {
                     valid.push((tid, sc));
                 }
             }

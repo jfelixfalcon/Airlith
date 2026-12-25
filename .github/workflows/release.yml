@@ -147,7 +147,8 @@ jobs:
           stage="/tmp/stage-toolkit"
           rm -rf "$stage" && mkdir -p "$stage"
           cp airlith/exporter/export_graph.py tools/audit/test_airlith_suite.py \
-             tools/audit/bench_openai.py tools/audit/audit_image.py LICENSE NOTICE "$stage/"
+             tools/audit/test_v070_e2e.py tools/audit/bench_openai.py \
+             tools/audit/audit_image.py LICENSE NOTICE "$stage/"
           tar -czf "dist/airlith-toolkit-${TAG}.tar.gz" -C "$stage" .
 
           # 4. Validated SPIR-V 1.3 Shader Bundle (audit artifact)
@@ -321,8 +322,8 @@ jobs:
 
             | Artifact | Image Reference |
             | :--- | :--- |
-            | **Airlith Universal** *(NVIDIA PTX + AMD RADV + Intel ANV)* | `ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal` |
-            | **Airlith Slim** *(`FROM scratch`, ~7.4 MB)* | `ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}` |
+            | **Airlith Universal** *(NVIDIA PTX + AMD RADV + Intel ANV + CPU SIMD)* | `ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}-universal` |
+            | **Airlith Slim** *(`FROM scratch`, < 10 MB — GPU + CPU SIMD)* | `ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk:${{ needs.resolve-tag.outputs.tag }}` |
             | **Zero-RWX OCI JIT Cache Sync** *(`FROM scratch`)* | `ghcr.io/jfelixfalcon/airlith/jit-cache-sync:${{ needs.resolve-tag.outputs.tag }}` |
             | **Universal Kubernetes Helm Chart (OCI)** | `oci://ghcr.io/jfelixfalcon/airlith/charts/universal-llm-serving:${{ needs.resolve-tag.outputs.version }}` |
 

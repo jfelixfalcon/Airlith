@@ -170,7 +170,7 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "universal-llm.fullname" . }}-offline-env
-          {{- if or (and .Values.hardware.hostGpuPassthrough.enabled (or .Values.hardware.hostGpuPassthrough.hostDriverLibsPath .Values.hardware.hostGpuPassthrough.vulkanIcdPath)) .Values.auth.apiKeySecretName .Values.security.signingKeySecretName }}
+          {{- if or (and .Values.hardware.hostGpuPassthrough.enabled (or .Values.hardware.hostGpuPassthrough.hostDriverLibsPath .Values.hardware.hostGpuPassthrough.vulkanIcdPath)) .Values.auth.apiKeySecretName .Values.auth.adminApiEnabled .Values.security.signingKeySecretName .Values.security.ed25519PubkeysConfigMapName .Values.tracing.otlpEndpoint }}
           env:
             {{- if and .Values.hardware.hostGpuPassthrough.enabled .Values.hardware.hostGpuPassthrough.hostDriverLibsPath }}
             - name: LD_LIBRARY_PATH
@@ -187,12 +187,38 @@ spec:
                   name: {{ .Values.auth.apiKeySecretName | quote }}
                   key: {{ .Values.auth.apiKeySecretKey | default "api-key" | quote }}
             {{- end }}
+            {{- if .Values.auth.adminApiEnabled }}
+            - name: AIRLITH_ENABLE_ADMIN_API
+              value: "1"
+            - name: AIRLITH_MODELS_ROOT
+              value: "/models"
+            {{- if .Values.auth.adminKeySecretName }}
+            - name: AIRLITH_ADMIN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.adminKeySecretName | quote }}
+                  key: {{ .Values.auth.adminKeySecretKey | default "admin-key" | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.security.signingKeySecretName }}
             - name: AIRLITH_SIGNING_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.security.signingKeySecretName | quote }}
                   key: {{ .Values.security.signingKeySecretKey | default "signing-key" | quote }}
+            {{- end }}
+            {{- if .Values.security.ed25519PubkeysConfigMapName }}
+            - name: AIRLITH_ED25519_PUBKEYS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.security.ed25519PubkeysConfigMapName | quote }}
+                  key: {{ .Values.security.ed25519PubkeysConfigMapKey | default "pubkeys" | quote }}
+            {{- end }}
+            {{- if .Values.tracing.otlpEndpoint }}
+            - name: AIRLITH_OTLP_ENDPOINT
+              value: {{ .Values.tracing.otlpEndpoint | quote }}
+            - name: AIRLITH_OTLP_SERVICE_NAME
+              value: {{ .Values.tracing.serviceName | default "airlith-server" | quote }}
             {{- end }}
           {{- end }}
           ports:

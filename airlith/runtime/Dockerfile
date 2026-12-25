@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1.7
 # ==============================================================================
-# Airlith v0.6.0 Slim Multi-Arch Container (linux/amd64 + linux/arm64 DGX Spark!)
+# Airlith v0.7.0 Slim Multi-Arch Container (linux/amd64 + linux/arm64 DGX Spark!)
 # - ZERO Python, ZERO PyTorch, ZERO CUDA Toolkit, ZERO cuBLAS/cuDNN, ZERO LLVM!
 # - Natively cross-compiles pure-Rust binary on $BUILDPLATFORM (15s for arm64 —
-#   zero QEMU Rust compilation!) and copies ONLY the ~1.5-1.8 MB binary +
-#   minimal target-arch glibc dynamic loader (~7.4 MB total) into FROM scratch!
+#   zero QEMU Rust compilation!) and copies ONLY the ~2.4 MB binary +
+#   minimal target-arch glibc dynamic loader (<10 MB total) into FROM scratch!
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM rust:1.88-slim AS builder
+FROM --platform=$BUILDPLATFORM rust:1.90-slim AS builder
 
 ARG TARGETARCH
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 
 RUN set -eu \

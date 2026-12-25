@@ -1,10 +1,11 @@
-//! Clean hardware-agnostic GPU backend abstraction for Airlith v0.6.0.
+//! Clean hardware-agnostic execution backend abstraction for Airlith v0.7.0.
 //!
-//! Universal Model Architecture Support:
-//!   - Supports BF16 + On-the-Fly Group-32 INT4 (`Q4_G32`) weights
-//!   - True continuous multi-request batching (`B = 1..max_batch_size`) + chunked prefill GEMM
-//!   - Universal Tile-IR ops: Llama / Qwen2 / Qwen3 / Mistral / Mixtral / Phi-3/4 / DeepSeek /
-//!     Gemma 2 / Gemma 3 / Gemma 4 (`E2B`/`E4B` PLE, `26B-A4B` MoE, `31B` Dense)!
+//! Universal Model Architecture & Hardware Support:
+//!   - NVIDIA CUDA PTX 8.0, AMD/Intel Vulkan SPIR-V 1.3, and Pure-Rust SIMD CPU (AVX-512 / AVX2 / NEON)
+//!   - Supports BF16 + On-the-Fly/Pre-Quantized Group-32 INT4 (`Q4_G32`) weights
+//!   - Continuous multi-request batching (`B = 1..max_batch_size`) + chunked prefill GEMM
+//!   - Causal LLMs (Llama, Qwen2/3, Mistral/Mixtral, Phi-3/4, DeepSeek, Gemma 2/3/4 PLE + MoE)
+//!     AND Embedding / Bidirectional Encoder models (Qwen3-Embedding, EmbeddingGemma, Nomic, BGE/BERT)
 
 pub const MAX_BATCH_SIZE: usize = 32;
 
@@ -41,10 +42,10 @@ impl ActKind {
 
 #[derive(Debug, Clone)]
 pub struct BackendInfo {
-    pub vendor: String,       // "nvidia" | "amd" | "intel" | "vulkan"
-    pub backend_kind: String, // "cuda-ptx" | "vulkan-spirv"
+    pub vendor: String,       // "nvidia" | "amd" | "intel" | "vulkan" | "cpu"
+    pub backend_kind: String, // "cuda-ptx" | "vulkan-spirv" | "cpu-simd"
     pub device_name: String,
-    pub arch_tag: String,     // e.g. "sm89", "amd-744c"
+    pub arch_tag: String,     // e.g. "sm89", "amd-744c", "x86_64-avx2", "aarch64-neon"
     pub driver_info: String,
 }
 
@@ -52,8 +53,8 @@ pub struct BackendInfo {
 pub struct GemvConfig {
     pub id: usize,
     pub name: &'static str,
-    pub param_a: u32,        // CUDA: warps_per_block | Vulkan: groups_per_wg
-    pub param_b: u32,        // CUDA: 32              | Vulkan: threads_per_group (32 or 64)
+    pub param_a: u32,        // CUDA: warps_per_block | Vulkan: groups_per_wg | CPU: threads
+    pub param_b: u32,        // CUDA: 32              | Vulkan: threads_per_group
     pub vec_width: u32,      // BF16: 1, 2, 4, 8      | Q4: 8 (u32) or 32 (v4.u32)
     pub rows_per_group: u32, // 1, 2, or 4
     pub use_subgroup: bool,
@@ -75,7 +76,7 @@ pub enum WeightRef {
     Q4 { qs: GpuBuf, scales: GpuBuf },
 }
 
-/// Per-token runtime metadata uploaded to GPU before each batched step.
+/// Per-token runtime metadata uploaded to backend before each batched step.
 /// Layout matches GPU `[u32; 4]` per token: `[token_id, pos, seq_len, slot_id]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,6 +96,12 @@ pub enum CompiledOp {
         dim: u32,
         scale: f32,
     },
+    PosEmbedAdd {
+        inout: GpuBuf,
+        pos_weight: GpuBuf,
+        type_weight: Option<GpuBuf>,
+        dim: u32,
+    },
     FusedRMSNorm {
         out: GpuBuf,
         input: GpuBuf,
@@ -103,6 +110,14 @@ pub enum CompiledOp {
         eps: f32,
         weight_offset: f32,
         num_heads: u32,
+    },
+    LayerNorm {
+        out: GpuBuf,
+        input: GpuBuf,
+        weight: GpuBuf,
+        bias: Option<GpuBuf>,
+        n: u32,
+        eps: f32,
     },
     TileGEMM {
         out: GpuBuf,
@@ -150,6 +165,11 @@ pub enum CompiledOp {
         out: GpuBuf,
         gate: GpuBuf,
         up: GpuBuf,
+        size: u32,
+        act: ActKind,
+    },
+    ElemAct {
+        inout: GpuBuf,
         size: u32,
         act: ActKind,
     },
@@ -231,6 +251,9 @@ pub trait GpuBackend: Send + Sync {
     fn info(&self) -> &BackendInfo;
     fn bind_thread(&self) -> Result<(), String>;
 
+    /// Returns `(used_bytes, total_bytes)` for device VRAM (or host RAM on CPU backend).
+    fn memory_info(&self) -> (u64, u64);
+
     fn alloc(&mut self, bytes: usize) -> Result<GpuBuf, String>;
     fn copy_htod(&self, dst: GpuBuf, src: &[u8]) -> Result<(), String>;
     fn copy_dtoh(&self, dst: &mut [u8], src: GpuBuf) -> Result<(), String>;
@@ -265,4 +288,8 @@ pub trait GpuBackend: Send + Sync {
         head_src_row: u32,
         head_count: u32,
     ) -> Result<Vec<u32>, String>;
+
+    /// Executes an arbitrary slice of `CompiledOp`s for the given batch tokens (used by
+    /// bidirectional encoder layers and custom embedding heads).
+    fn run_ops_slice(&mut self, ops: &[CompiledOp], meta: &[BatchTokenMeta]) -> Result<(), String>;
 }

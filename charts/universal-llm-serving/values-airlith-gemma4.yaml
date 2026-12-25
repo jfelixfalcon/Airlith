@@ -7,7 +7,7 @@ engine:
   image:
     # Override to your internal air-gap registry (e.g. airgap-registry:5000/ai/airlith-zero-sdk) when disconnected
     repository: "ghcr.io/jfelixfalcon/airlith/airlith-zero-sdk"
-    tag: "v0.6.2-universal"
+    tag: "v0.7.0-universal"
   port: 8090
   extraArgs:
     - "--backend"
@@ -27,8 +27,8 @@ jitCache:
   enabled: true
   image:
     repository: "ghcr.io/jfelixfalcon/airlith/jit-cache-sync"
-    tag: "v0.6.2"
-  engineTag: "airlith-v0.6.2"
+    tag: "v0.7.0"
+  engineTag: "airlith-v0.7.0"
 
 hardware:
   vendor: "nvidia" # Set to "amd" or "intel" (and enable hostGpuPassthrough.driDevices) for non-NVIDIA nodes

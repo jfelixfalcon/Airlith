@@ -5,6 +5,31 @@ All notable changes to **Airlith** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-24
+
+### Added
+- **Pure-Rust SIMD CPU Fallback Backend (`cpu_backend.rs`, `--backend cpu` / `--allow-cpu-fallback`):**
+  - Runtime-dispatched x86_64 AVX-512F / AVX2+FMA and aarch64 NEON SIMD `Q4_G32` & `BF16` GEMV/GEMM kernels with `std::thread::scope` row parallelism and full `CompiledOp` parity (causal LLMs, MoE, and bidirectional encoders).
+  - Fail-closed default on `--backend auto` (GPU pods never silently degrade to CPU unless `--allow-cpu-fallback` is explicitly set). Added `values-airlith-cpu.yaml` Helm preset.
+- **Self-Contained, Page-Aligned, Signed `.airpack` Model Bundles (`airpack.rs`, `--pack`):**
+  - Single-file `APAK0001` bundle containing `.airgraph` + `tokenizer.json` + pre-quantized `Q4_G32` linear weights + all non-Q4 BF16/F32 tensors (embeddings, tied `embed_tokens`, norms, biases, scalars, and 4096-byte aligned zero-copy `mmap` PLE tables) with per-section SHA-256 verification and Ed25519/HMAC manifest signatures.
+  - Eliminates shipping raw BF16 SafeTensors across air gaps (~3–4× smaller transfer) with `0 ms` startup re-quantization; supported directly by `--model /models/foo.airpack` and `export_graph.py --pack-airpack`.
+- **Asymmetric Ed25519 Multi-Key Cartridge Signing & Full Manifest Integrity (`crypto.rs`, `graph.rs`, `export_graph.py`):**
+  - Offline Ed25519 signing (`--ed25519-keygen`, `--sign-cartridge`, `export_graph.py --ed25519-key`) and multi-key runtime trust (`--ed25519-pubkey`, `--ed25519-trust-dir`, `AIRLITH_ED25519_PUBKEYS`) for zero-downtime key rotation (dual-signing supported on both `.airgraph` and `.airpack`).
+  - Full canonical `manifest_sha256` covering metadata, `dims`, `tokens`, `buffers`, all numeric op hyperparameters (bit-exact IEEE-754 f32), and optional `artifacts_sha256` file digests.
+- **Authenticated `/v1/status`, GPU VRAM Reclamation, & Opt-In Model Hot-Swapping (`cuda_driver.rs`, `cuda_backend.rs`, `vulkan_driver.rs`, `engine.rs`, `server.rs`):**
+  - Implemented full CUDA (`cuMemFree_v2`, `cuModuleUnload`, `cuStreamDestroy_v2`, `cuCtxDestroy_v2`, `cuMemGetInfo_v2`) and Vulkan (`vkDestroy*`, `vkFreeMemory`, `vkDeviceWaitIdle`) `Drop` teardown and VRAM telemetry (`airlith_vram_used_bytes`, `airlith_vram_total_bytes`).
+  - Added authenticated `GET /v1/status` (backend, GPU/CPU memory, active model, `.airpack`/`.tq4` hit, Radix prefix hit ratio, pinned KV blocks, queue depth) and opt-in admin control plane (`--enable-admin-api --admin-key ... --models-root ...`) supporting `GET /v1/admin/models`, `POST /v1/admin/load` (drain → drop VRAM → load with automatic rollback & path-traversal confinement), and `POST /v1/admin/prefix/unpin`.
+- **OpenAI `/v1/embeddings` Endpoint & Bidirectional Encoder Support (`engine.rs`, `tokenizer.rs`, `ptx_emitter.rs`, `spirv_emitter.rs`, `export_graph.py`):**
+  - Added `POST /v1/embeddings` (`float` and `base64` encoding + Matryoshka `dimensions` truncation + L2 normalization).
+  - Supports both causal decoder embedders (`Qwen3-Embedding`, last-token pooling) AND bidirectional encoders (`bge`/BERT, `nomic-embed`, `EmbeddingGemma`, mean/CLS pooling) via new `LayerNorm`, `PosEmbedAdd`, and `ElemAct` PTX/SPIR-V/CPU ops (`45/45` `spirv-val` clean shaders) plus a pure-Rust **WordPiece** tokenizer in `tokenizer.rs`.
+- **W3C `traceparent` & Zero-Dependency OTLP/HTTP JSON Tracing (`tracing.rs`, `server.rs`, Helm chart):**
+  - Extracts incoming W3C `traceparent`, echoes `X-Trace-ID` & `traceparent` (with CORS expose/allow headers), and optionally emits non-blocking OTLP/HTTP JSON spans (`--otlp-endpoint`) with queue wait, prefill vs. decode latency, Radix prefix reused tokens, and output token counts.
+  - Added Helm chart values for `tracing.otlpEndpoint`, `security.ed25519PubkeysConfigMapName`, `auth.adminApiEnabled`, and `networkPolicy.allowOtlpCIDR`.
+- **Capped Prefix Cache Pinning (`prompt_cache_key`) & Pure-Rust Regex DFA + EBNF/GBNF Grammar Decoding (`kv_alloc.rs`, `grammar.rs`, `sampler.rs`):**
+  - Bounded prefix pinning (`--max-pinned-kv-ratio 0.35`, `prompt_cache_key`, `airlith_kv_cache_blocks_pinned`) protecting repeated system prompts under burst traffic without KV pool deadlock; fixed tool/JSON guidance insertion to append after leading system prompts rather than busting cached prefixes.
+  - Added dead-state-pruned byte-level `RegexDfa` (`response_format: {"type": "regex"}`, `guided_regex`, and JSON Schema `"pattern"`) and first-byte-bitmask-pruned `EbnfGrammar` (`response_format: {"type": "grammar"}`, `guided_grammar`) for syntactically guaranteed SQL, YARA, and DSL outputs.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

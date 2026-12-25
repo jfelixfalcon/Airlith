@@ -13,11 +13,12 @@ use crate::backend::{
 };
 use crate::spirv_emitter::{
     emit_spv_argmax_stage1, emit_spv_argmax_stage2, emit_spv_bf16_gemm_batched, emit_spv_bf16_gemv,
-    emit_spv_copy_slice, emit_spv_elem_scale, emit_spv_embed, emit_spv_fused_gate_up_swiglu_bf16,
-    emit_spv_fused_gate_up_swiglu_q4, emit_spv_fused_res_rmsnorm, emit_spv_gated_act,
-    emit_spv_kv_write, emit_spv_logit_softcap, emit_spv_moe_down_reduce_bf16,
-    emit_spv_moe_down_reduce_q4, emit_spv_moe_gate_up_act_bf16, emit_spv_moe_gate_up_act_q4,
-    emit_spv_moe_router, emit_spv_paged_attn, emit_spv_q4_gemm_batched, emit_spv_q4_gemv,
+    emit_spv_copy_slice, emit_spv_elem_act, emit_spv_elem_scale, emit_spv_embed,
+    emit_spv_fused_gate_up_swiglu_bf16, emit_spv_fused_gate_up_swiglu_q4,
+    emit_spv_fused_res_rmsnorm, emit_spv_gated_act, emit_spv_kv_write, emit_spv_layernorm,
+    emit_spv_logit_softcap, emit_spv_moe_down_reduce_bf16, emit_spv_moe_down_reduce_q4,
+    emit_spv_moe_gate_up_act_bf16, emit_spv_moe_gate_up_act_q4, emit_spv_moe_router,
+    emit_spv_paged_attn, emit_spv_pos_embed_add, emit_spv_q4_gemm_batched, emit_spv_q4_gemv,
     emit_spv_residual_add, emit_spv_rmsnorm, emit_spv_rope, vulkan_gemv_candidates,
 };
 use std::collections::HashMap;
@@ -163,6 +164,18 @@ type PfnVkCreateFence = unsafe extern "C" fn(VkDevice, *const VkFenceCreateInfo,
 type PfnVkResetFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkResult;
 type PfnVkWaitForFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence, u32, u64) -> VkResult;
 type PfnVkQueueSubmit = unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
+type PfnVkDeviceWaitIdle = unsafe extern "C" fn(VkDevice) -> VkResult;
+type PfnVkDestroyBuffer = unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void);
+type PfnVkFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void);
+type PfnVkDestroyPipeline = unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void);
+type PfnVkDestroyPipelineLayout = unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void);
+type PfnVkDestroyDescriptorSetLayout = unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
+type PfnVkDestroyDescriptorPool = unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void);
+type PfnVkDestroyCommandPool = unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void);
+type PfnVkDestroyFence = unsafe extern "C" fn(VkDevice, VkFence, *const c_void);
+type PfnVkDestroyDevice = unsafe extern "C" fn(VkDevice, *const c_void);
+type PfnVkDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
+const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x01;
 
 struct VkFns {
     vkCreateBuffer: PfnVkCreateBuffer,
@@ -193,17 +206,31 @@ struct VkFns {
     vkResetFences: PfnVkResetFences,
     vkWaitForFences: PfnVkWaitForFences,
     vkQueueSubmit: PfnVkQueueSubmit,
+    vkDeviceWaitIdle: PfnVkDeviceWaitIdle,
+    vkDestroyBuffer: PfnVkDestroyBuffer,
+    vkFreeMemory: PfnVkFreeMemory,
+    vkDestroyPipeline: PfnVkDestroyPipeline,
+    vkDestroyPipelineLayout: PfnVkDestroyPipelineLayout,
+    vkDestroyDescriptorSetLayout: PfnVkDestroyDescriptorSetLayout,
+    vkDestroyDescriptorPool: PfnVkDestroyDescriptorPool,
+    vkDestroyCommandPool: PfnVkDestroyCommandPool,
+    vkDestroyFence: PfnVkDestroyFence,
+    vkDestroyDevice: PfnVkDestroyDevice,
+    vkDestroyInstance: PfnVkDestroyInstance,
 }
 
 struct BufAlloc { buffer: VkBuffer, memory: VkDeviceMemory, size: usize }
 
 struct VkPipelines {
     embed: VkPipeline,
+    pos_embed_add: VkPipeline,
     rmsnorm: VkPipeline,
+    layernorm: VkPipeline,
     rope: VkPipeline,
     kv_write: VkPipeline,
     paged_attn: HashMap<u32, VkPipeline>,
     gated_act: VkPipeline,
+    elem_act: VkPipeline,
     residual_add: VkPipeline,
     elem_scale: VkPipeline,
     copy_slice: VkPipeline,
@@ -230,10 +257,13 @@ struct VkPipelines {
 
 pub struct VulkanBackend {
     _lib: *mut c_void,
+    instance: VkInstance,
     info: BackendInfo,
     device: VkDevice,
     queue: VkQueue,
     mem_props: VkPhysicalDeviceMemoryProperties,
+    total_vram_bytes: u64,
+    allocated_bytes: usize,
     fns: VkFns,
     ds_layout: VkDescriptorSetLayout,
     pipe_layout: VkPipelineLayout,
@@ -402,7 +432,25 @@ impl VulkanBackend {
                 vkResetFences: vk_sym(get_proc, inst, "vkResetFences")?,
                 vkWaitForFences: vk_sym(get_proc, inst, "vkWaitForFences")?,
                 vkQueueSubmit: vk_sym(get_proc, inst, "vkQueueSubmit")?,
+                vkDeviceWaitIdle: vk_sym(get_proc, inst, "vkDeviceWaitIdle")?,
+                vkDestroyBuffer: vk_sym(get_proc, inst, "vkDestroyBuffer")?,
+                vkFreeMemory: vk_sym(get_proc, inst, "vkFreeMemory")?,
+                vkDestroyPipeline: vk_sym(get_proc, inst, "vkDestroyPipeline")?,
+                vkDestroyPipelineLayout: vk_sym(get_proc, inst, "vkDestroyPipelineLayout")?,
+                vkDestroyDescriptorSetLayout: vk_sym(get_proc, inst, "vkDestroyDescriptorSetLayout")?,
+                vkDestroyDescriptorPool: vk_sym(get_proc, inst, "vkDestroyDescriptorPool")?,
+                vkDestroyCommandPool: vk_sym(get_proc, inst, "vkDestroyCommandPool")?,
+                vkDestroyFence: vk_sym(get_proc, inst, "vkDestroyFence")?,
+                vkDestroyDevice: vk_sym(get_proc, inst, "vkDestroyDevice")?,
+                vkDestroyInstance: vk_sym(get_proc, inst, "vkDestroyInstance")?,
             };
+
+            let mut total_vram_bytes = 0u64;
+            for hi in 0..mem_props.memoryHeapCount.min(16) as usize {
+                if (mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 {
+                    total_vram_bytes = total_vram_bytes.saturating_add(mem_props.memoryHeaps[hi].size);
+                }
+            }
 
             let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..6u32).map(|i| VkDescriptorSetLayoutBinding {
                 binding: i, descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1,
@@ -445,8 +493,9 @@ impl VulkanBackend {
 
             Ok(Self {
                 _lib: lib,
+                instance: inst,
                 info: BackendInfo { vendor, backend_kind: "vulkan-spirv".to_string(), device_name, arch_tag, driver_info },
-                device, queue, mem_props, fns, ds_layout, pipe_layout, ds_pool,
+                device, queue, mem_props, total_vram_bytes, allocated_bytes: 0, fns, ds_layout, pipe_layout, ds_pool,
                 ds_cache: Mutex::new(HashMap::new()),
                 cmd_pool, util_cmd: cbs[0], dynamic_cmd: cbs[1], cmd_cache: HashMap::new(),
                 fence, staging_buf, staging_mem, staging_ptr: mapped as *mut u8,
@@ -573,11 +622,25 @@ impl VulkanBackend {
                 let bo = self.buffers[out].buffer; let bw = self.buffers[weight].buffer;
                 self.record_dispatch_smart(cmd, pipes.embed, [bo, bw, d, d, d, mb], &[dim, scale.to_bits(), 0, 0, 0, 0, 0, 0], ((dim + 255) / 256, batch, 1), &[bw, mb], &[bo], dirty_writes, last_pipe, barriers_emitted)
             }
+            CompiledOp::PosEmbedAdd { inout, pos_weight, type_weight, dim } => {
+                let bio = self.buffers[inout].buffer;
+                let bpw = self.buffers[pos_weight].buffer;
+                let btw = type_weight.map(|w| self.buffers[w].buffer).unwrap_or(d);
+                let has_t = if type_weight.is_some() { 1 } else { 0 };
+                self.record_dispatch_smart(cmd, pipes.pos_embed_add, [bio, bpw, btw, d, d, mb], &[dim, has_t, 0, 0, 0, 0, 0, 0], ((dim + 255) / 256, batch, 1), &[bio, bpw, btw, mb], &[bio], dirty_writes, last_pipe, barriers_emitted)
+            }
             CompiledOp::FusedRMSNorm { out, input, weight, n, eps, weight_offset, num_heads } => {
                 let bo = self.buffers[out].buffer; let bi = self.buffers[input].buffer;
                 let bw = weight.map(|w| self.buffers[w].buffer).unwrap_or(d);
                 let has_w = if weight.is_some() { 1 } else { 0 };
                 self.record_dispatch_smart(cmd, pipes.rmsnorm, [bo, bi, bw, d, d, d], &[n, eps.to_bits(), rms_src_row_off * num_heads, has_w, weight_offset.to_bits(), 0, 0, 0], (batch * num_heads, 1, 1), &[bi, bw], &[bo], dirty_writes, last_pipe, barriers_emitted)
+            }
+            CompiledOp::LayerNorm { out, input, weight, bias, n, eps } => {
+                let bo = self.buffers[out].buffer; let bi = self.buffers[input].buffer;
+                let bw = self.buffers[weight].buffer;
+                let bb = bias.map(|b| self.buffers[b].buffer).unwrap_or(d);
+                let has_b = if bias.is_some() { 1 } else { 0 };
+                self.record_dispatch_smart(cmd, pipes.layernorm, [bo, bi, bw, bb, d, d], &[n, eps.to_bits(), rms_src_row_off, has_b, 0, 0, 0, 0], (batch, 1, 1), &[bi, bw, bb], &[bo], dirty_writes, last_pipe, barriers_emitted)
             }
             CompiledOp::TileGEMM { out, input, weight, bias, out_dim, in_dim } => {
                 let bo = self.buffers[out].buffer; let bi = self.buffers[input].buffer;
@@ -639,6 +702,10 @@ impl VulkanBackend {
             CompiledOp::GatedAct { out, gate, up, size, act } => {
                 let bo = self.buffers[out].buffer; let bg = self.buffers[gate].buffer; let bu = self.buffers[up].buffer;
                 self.record_dispatch_smart(cmd, pipes.gated_act, [bo, bg, bu, d, d, d], &[size, act as u32, 0, 0, 0, 0, 0, 0], ((size + 255) / 256, batch, 1), &[bg, bu], &[bo], dirty_writes, last_pipe, barriers_emitted)
+            }
+            CompiledOp::ElemAct { inout, size, act } => {
+                let bio = self.buffers[inout].buffer;
+                self.record_dispatch_smart(cmd, pipes.elem_act, [bio, d, d, d, d, d], &[size, act as u32, 0, 0, 0, 0, 0, 0], ((size + 255) / 256, batch, 1), &[bio], &[bio], dirty_writes, last_pipe, barriers_emitted)
             }
             CompiledOp::ResidualAdd { inout, addend, n, alpha, beta } => {
                 let bio = self.buffers[inout].buffer; let bad = self.buffers[addend].buffer;
@@ -766,9 +833,63 @@ impl VulkanBackend {
     }
 }
 
+impl Drop for VulkanBackend {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.fns.vkDeviceWaitIdle)(self.device);
+            if let Some(pipes) = self.pipelines.take() {
+                let single = [
+                    pipes.embed, pipes.pos_embed_add, pipes.rmsnorm, pipes.layernorm, pipes.rope,
+                    pipes.kv_write, pipes.gated_act, pipes.elem_act, pipes.residual_add,
+                    pipes.elem_scale, pipes.copy_slice, pipes.logit_softcap, pipes.fused_res_rmsnorm,
+                    pipes.fused_gus_q4_bt1, pipes.fused_gus_q4_bt4, pipes.fused_gus_bf16_bt1,
+                    pipes.fused_gus_bf16_bt4, pipes.gemm_q4_bt4, pipes.gemm_q4_bt8,
+                    pipes.gemm_bf16_bt4, pipes.gemm_bf16_bt8, pipes.moe_router, pipes.moe_gu_q4,
+                    pipes.moe_down_q4, pipes.moe_gu_bf16, pipes.moe_down_bf16,
+                    pipes.argmax_stage1, pipes.argmax_stage2,
+                ];
+                for p in single {
+                    if p != 0 { (self.fns.vkDestroyPipeline)(self.device, p, ptr::null()); }
+                }
+                for (_, p) in pipes.paged_attn {
+                    if p != 0 { (self.fns.vkDestroyPipeline)(self.device, p, ptr::null()); }
+                }
+                for (_, p) in pipes.bf16_gemv {
+                    if p != 0 { (self.fns.vkDestroyPipeline)(self.device, p, ptr::null()); }
+                }
+                for (_, p) in pipes.q4_gemv {
+                    if p != 0 { (self.fns.vkDestroyPipeline)(self.device, p, ptr::null()); }
+                }
+            }
+            for b in self.buffers.drain(..) {
+                (self.fns.vkDestroyBuffer)(self.device, b.buffer, ptr::null());
+                (self.fns.vkFreeMemory)(self.device, b.memory, ptr::null());
+            }
+            for (buf, mem) in [
+                (self.staging_buf, self.staging_mem),
+                (self.dummy_buf, self._dummy_mem),
+                (self.meta_buf, self._meta_mem),
+                (self.argmax_vals_buf, self._argmax_vals_mem),
+                (self.argmax_idxs_buf, self._argmax_idxs_mem),
+            ] {
+                if buf != 0 { (self.fns.vkDestroyBuffer)(self.device, buf, ptr::null()); }
+                if mem != 0 { (self.fns.vkFreeMemory)(self.device, mem, ptr::null()); }
+            }
+            if self.fence != 0 { (self.fns.vkDestroyFence)(self.device, self.fence, ptr::null()); }
+            if !self.cmd_pool.is_null() { (self.fns.vkDestroyCommandPool)(self.device, self.cmd_pool, ptr::null()); }
+            if self.ds_pool != 0 { (self.fns.vkDestroyDescriptorPool)(self.device, self.ds_pool, ptr::null()); }
+            if self.pipe_layout != 0 { (self.fns.vkDestroyPipelineLayout)(self.device, self.pipe_layout, ptr::null()); }
+            if self.ds_layout != 0 { (self.fns.vkDestroyDescriptorSetLayout)(self.device, self.ds_layout, ptr::null()); }
+            if !self.device.is_null() { (self.fns.vkDestroyDevice)(self.device, ptr::null()); }
+            if !self.instance.is_null() { (self.fns.vkDestroyInstance)(self.instance, ptr::null()); }
+        }
+    }
+}
+
 impl GpuBackend for VulkanBackend {
     fn info(&self) -> &BackendInfo { &self.info }
     fn bind_thread(&self) -> Result<(), String> { Ok(()) }
+    fn memory_info(&self) -> (u64, u64) { (self.allocated_bytes as u64, self.total_vram_bytes) }
 
     fn alloc(&mut self, bytes: usize) -> Result<GpuBuf, String> {
         let (buffer, memory) = unsafe {
@@ -776,6 +897,7 @@ impl GpuBackend for VulkanBackend {
         };
         let id = self.buffers.len();
         self.buffers.push(BufAlloc { buffer, memory, size: bytes });
+        self.allocated_bytes = self.allocated_bytes.saturating_add(bytes);
         Ok(id)
     }
 
@@ -834,10 +956,13 @@ impl GpuBackend for VulkanBackend {
         }
 
         let spv_embed = emit_spv_embed(); add_spv(&spv_embed);
+        let spv_pos = emit_spv_pos_embed_add(); add_spv(&spv_pos);
         let spv_rms = emit_spv_rmsnorm(); add_spv(&spv_rms);
+        let spv_ln = emit_spv_layernorm(); add_spv(&spv_ln);
         let spv_rope = emit_spv_rope(); add_spv(&spv_rope);
         let spv_kv = emit_spv_kv_write(); add_spv(&spv_kv);
         let spv_gact = emit_spv_gated_act(); add_spv(&spv_gact);
+        let spv_eact = emit_spv_elem_act(); add_spv(&spv_eact);
         let spv_add = emit_spv_residual_add(); add_spv(&spv_add);
         let spv_escale = emit_spv_elem_scale(); add_spv(&spv_escale);
         let spv_cslice = emit_spv_copy_slice(); add_spv(&spv_cslice);
@@ -872,11 +997,14 @@ impl GpuBackend for VulkanBackend {
 
         self.pipelines = Some(VkPipelines {
             embed: self.build_pipeline("embed", &spv_embed)?,
+            pos_embed_add: self.build_pipeline("pos_embed_add", &spv_pos)?,
             rmsnorm: self.build_pipeline("rmsnorm", &spv_rms)?,
+            layernorm: self.build_pipeline("layernorm", &spv_ln)?,
             rope: self.build_pipeline("rope", &spv_rope)?,
             kv_write: self.build_pipeline("kv_write", &spv_kv)?,
             paged_attn,
             gated_act: self.build_pipeline("gated_act", &spv_gact)?,
+            elem_act: self.build_pipeline("elem_act", &spv_eact)?,
             residual_add: self.build_pipeline("residual_add", &spv_add)?,
             elem_scale: self.build_pipeline("elem_scale", &spv_escale)?,
             copy_slice: self.build_pipeline("copy_slice", &spv_cslice)?,
@@ -991,5 +1119,34 @@ impl GpuBackend for VulkanBackend {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    fn run_ops_slice(&mut self, ops: &[CompiledOp], meta: &[BatchTokenMeta]) -> Result<(), String> {
+        let b = meta.len() as u32;
+        if b == 0 {
+            return Ok(());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, self.staging_ptr, meta.len() * 16);
+            vk_check((self.fns.vkResetCommandBuffer)(self.dynamic_cmd, 0), "vkResetCommandBuffer(slice)")?;
+            let bi = VkCommandBufferBeginInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, pNext: ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, pInheritanceInfo: ptr::null(),
+            };
+            vk_check((self.fns.vkBeginCommandBuffer)(self.dynamic_cmd, &bi), "vkBeginCommandBuffer(slice)")?;
+            let cp_meta = VkBufferCopy { srcOffset: 0, dstOffset: 0, size: (b as u64) * 16 };
+            (self.fns.vkCmdCopyBuffer)(self.dynamic_cmd, self.staging_buf, self.meta_buf, 1, &cp_meta);
+            self.emit_barrier(self.dynamic_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        }
+        let mut dirty_writes: Vec<VkBuffer> = Vec::with_capacity(16);
+        let mut last_pipe: VkPipeline = 0;
+        let mut barriers_emitted: usize = 0;
+        for op in ops {
+            self.record_op_smart(self.dynamic_cmd, op, b, 0, &mut dirty_writes, &mut last_pipe, &mut barriers_emitted)?;
+        }
+        unsafe {
+            vk_check((self.fns.vkEndCommandBuffer)(self.dynamic_cmd), "vkEndCommandBuffer(slice)")?;
+        }
+        self.submit_and_wait(self.dynamic_cmd)
     }
 }

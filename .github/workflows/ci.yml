@@ -49,13 +49,17 @@ jobs:
           ./airlith/runtime/target/release/airlith-server --dump-spv /tmp/spv-ci
           total=$(ls /tmp/spv-ci/*.spv | wc -l)
           echo "Synthesized $total SPIR-V shaders"
-          test "$total" -ge 42
+          test "$total" -ge 45
           ok=0
           for f in /tmp/spv-ci/*.spv; do
             spirv-val --target-env vulkan1.2 "$f"
             ok=$((ok + 1))
           done
           echo "SPIR-V validation PASSED: $ok/$total shaders"
+
+      - name: Run v0.7.0 live CPU E2E suite (airpack, Ed25519, embeddings, hot-swap, OTLP, grammar)
+        run: |
+          python3 tools/audit/test_v070_e2e.py
 
   go-tools:
     name: Go Air-Gap CLIs (airgap-sync & jit-cache-sync)
@@ -163,7 +167,7 @@ jobs:
         with:
           version: "v3.17.3"
 
-      - name: Lint and render all 9 presets (Option 1 + Option 2 + Hardened Prod)
+      - name: Lint and render all 10 presets (Option 1 + Option 2 + CPU + Hardened Prod)
         run: |
           helm lint --strict charts/universal-llm-serving
           make lint-chart

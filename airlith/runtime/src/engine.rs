@@ -1,22 +1,24 @@
+use crate::airpack::AirPackStore;
 use crate::backend::{
     ActKind, BackendInfo, BatchTokenMeta, CompiledOp, GemvConfig, GpuBackend, GpuBuf, QuantMode,
     WeightRef, MAX_BATCH_SIZE,
 };
+use crate::cpu_backend::CpuSimdBackend;
 use crate::cuda_backend::CudaPtxBackend;
+use crate::graph::{AirGraphCartridge, MmapTensor, SafeTensorsStore, TileOp, TrustPolicy};
 use crate::kv_alloc::{RadixBlockAllocator, KV_BLOCK_SIZE};
 use crate::metrics::PrometheusMetrics;
 use crate::quant::quantize_bf16_to_q4_g32;
-use crate::sampler::{sample_next_token, JsonSchemaFsm, SamplingParams};
-use crate::graph::{MmapTensor, SafeTensorsStore, AirGraphCartridge, TileOp};
+use crate::sampler::{sample_next_token, SamplingParams, TokenConstraint};
 use crate::tokenizer::BpeTokenizer;
 use crate::vulkan_driver::VulkanBackend;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::Instant;
 
@@ -42,9 +44,15 @@ pub struct AutotuneResult {
     pub candidates_tested: usize,
 }
 
+#[derive(Debug, Clone)]
 pub struct EngineStaticInfo {
+    pub served_name: String,
+    pub model_path: String,
     pub backend_info: BackendInfo,
     pub model_type: String,
+    pub task: String, // "causal" | "embedding"
+    pub pooling: Option<String>,
+    pub bidirectional: bool,
     pub chat_template: String,
     pub unique_head_dims: Vec<usize>,
     pub kv_layers: usize,
@@ -53,6 +61,7 @@ pub struct EngineStaticInfo {
     pub host_offloaded_embeds: usize,
     pub host_embed_mmap: bool,
     pub weight_cache_hit: bool,
+    pub airpack_loaded: bool,
     pub crypto_integrity_verified: bool,
     pub exec_mode: String,
     pub quant_mode: QuantMode,
@@ -68,8 +77,12 @@ pub enum StreamEvent {
     Reasoning(String),
     Done {
         prompt_tokens: usize,
+        prefix_tokens_reused: usize,
         completion_tokens: usize,
         finish_reason: &'static str,
+        queue_wait_ms: f64,
+        prefill_ms: f64,
+        decode_ms: f64,
     },
     Error(String),
 }
@@ -79,26 +92,70 @@ pub struct InferRequest {
     pub raw_prompt: Option<String>,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
-    pub json_schema: Option<serde_json::Value>,
+    pub constraint: Option<TokenConstraint>,
+    pub json_schema_guidance: Option<String>,
+    pub prompt_cache_key: Option<String>,
     pub enable_thinking: bool,
     pub submitted_at: Instant,
     pub resp_tx: mpsc::Sender<StreamEvent>,
 }
 
+pub struct EmbedRequest {
+    pub inputs: Vec<String>,
+    pub dimensions: Option<usize>,
+    pub submitted_at: Instant,
+    pub resp_tx: mpsc::Sender<Result<EmbedResponseData, String>>,
+}
+
+pub struct EmbedResponseData {
+    pub embeddings: Vec<Vec<f32>>,
+    pub prompt_tokens: usize,
+    pub queue_wait_ms: f64,
+    pub compute_ms: f64,
+}
+
+pub struct HotSwapRequest {
+    pub model_path: PathBuf,
+    pub served_name: String,
+    pub quant_mode: Option<QuantMode>,
+    pub max_seq_len: Option<usize>,
+    pub max_batch_size: Option<usize>,
+    pub resp_tx: mpsc::Sender<Result<EngineStaticInfo, String>>,
+}
+
+pub enum SchedulerCmd {
+    Infer(InferRequest),
+    Embed(EmbedRequest),
+    HotSwap(HotSwapRequest),
+    UnpinPrefix {
+        key: String,
+        resp_tx: mpsc::Sender<usize>,
+    },
+}
+
 #[derive(Clone)]
 pub struct EngineHandle {
-    pub info: Arc<EngineStaticInfo>,
+    pub info: Arc<RwLock<Arc<EngineStaticInfo>>>,
     pub metrics: Arc<PrometheusMetrics>,
     pub draining: Arc<AtomicBool>,
+    pub swapping: Arc<AtomicBool>,
     pub max_queue: usize,
-    tx: mpsc::Sender<InferRequest>,
+    tx: mpsc::Sender<SchedulerCmd>,
 }
 
 impl EngineHandle {
+    pub fn snapshot_info(&self) -> Arc<EngineStaticInfo> {
+        Arc::clone(&self.info.read().unwrap())
+    }
+
     pub fn submit(&self, req: InferRequest) -> Result<(), (u16, String)> {
         if self.draining.load(Ordering::Relaxed) {
             self.metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
             return Err((503, "Server is draining for graceful shutdown".to_string()));
+        }
+        if self.swapping.load(Ordering::Relaxed) {
+            self.metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err((503, "Server is hot-swapping models; retry shortly".to_string()));
         }
         let q = self.metrics.queued_requests.load(Ordering::Relaxed);
         if q >= self.max_queue {
@@ -107,8 +164,35 @@ impl EngineHandle {
         }
         self.metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
         self.tx
-            .send(req)
+            .send(SchedulerCmd::Infer(req))
             .map_err(|_| (503, "Airlith scheduler thread exited".to_string()))
+    }
+
+    pub fn submit_embed(&self, req: EmbedRequest) -> Result<(), (u16, String)> {
+        if self.draining.load(Ordering::Relaxed) || self.swapping.load(Ordering::Relaxed) {
+            self.metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err((503, "Server is draining or swapping models".to_string()));
+        }
+        self.tx
+            .send(SchedulerCmd::Embed(req))
+            .map_err(|_| (503, "Airlith scheduler thread exited".to_string()))
+    }
+
+    pub fn submit_hotswap(&self, req: HotSwapRequest) -> Result<(), (u16, String)> {
+        if self.draining.load(Ordering::Relaxed) {
+            return Err((503, "Server is draining for graceful shutdown".to_string()));
+        }
+        self.tx
+            .send(SchedulerCmd::HotSwap(req))
+            .map_err(|_| (503, "Airlith scheduler thread exited".to_string()))
+    }
+
+    pub fn unpin_prefix(&self, key: String) -> Result<usize, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(SchedulerCmd::UnpinPrefix { key, resp_tx: tx })
+            .map_err(|_| "Scheduler thread exited".to_string())?;
+        rx.recv().map_err(|_| "Scheduler dropped unpin response".to_string())
     }
 }
 
@@ -134,18 +218,39 @@ pub struct HostEmbedOp {
     pub data: HostEmbedData,
 }
 
+#[derive(Clone)]
 pub struct LoadOptions {
+    pub served_name: String,
     pub max_seq_len: usize,
     pub backend_pref: String,
+    pub allow_cpu_fallback: bool,
+    pub cpu_threads: Option<usize>,
     pub quant_mode: QuantMode,
     pub max_batch_size: usize,
     pub prefix_cache_enabled: bool,
+    pub max_pinned_kv_ratio: f32,
     pub kv_cache_blocks: Option<usize>,
     pub weight_cache_enabled: bool,
-    pub signing_key: Option<String>,
+    pub trust: TrustPolicy,
+}
+
+pub struct EmbeddingPlan {
+    pub embed_ops: Vec<CompiledOp>,
+    pub layers: Vec<(Vec<CompiledOp>, Vec<CompiledOp>)>, // (pre_attn incl. KVWrite, post_attn from PagedAttn)
+    pub final_ops: Vec<CompiledOp>,
+    pub x_buf: GpuBuf,
+    pub q_buf: Option<GpuBuf>,
+    pub q_dim: usize,
+    pub out_buf: GpuBuf,
+    pub out_dim: usize,
+    pub pooling: &'static str,
+    pub bidirectional: bool,
+    pub normalize: bool,
 }
 
 pub struct AirlithEngine {
+    pub served_name: String,
+    pub model_path: PathBuf,
     pub backend: Box<dyn GpuBackend>,
     pub cartridge: AirGraphCartridge,
     pub tokenizer: BpeTokenizer,
@@ -154,34 +259,53 @@ pub struct AirlithEngine {
     pub quant_mode: QuantMode,
     pub max_batch_size: usize,
     pub prefix_cache_enabled: bool,
+    pub max_pinned_kv_ratio: f32,
     pub host_embeds: Vec<HostEmbedOp>,
     pub host_embed_mmap: bool,
     pub weight_cache_hit: bool,
+    pub airpack_loaded: bool,
     pub crypto_integrity_verified: bool,
-    pub logits_buf: GpuBuf,
+    pub logits_buf: Option<GpuBuf>,
+    pub embed_plan: Option<EmbeddingPlan>,
     pub block_table_buf: GpuBuf,
     pub total_kv_blocks: usize,
     pub max_blocks_per_seq: usize,
     max_seq_len: usize,
 }
 
-fn init_backend(pref: &str) -> Result<Box<dyn GpuBackend>, String> {
+fn init_backend(
+    pref: &str,
+    allow_cpu_fallback: bool,
+    cpu_threads: Option<usize>,
+) -> Result<Box<dyn GpuBackend>, String> {
     match pref {
         "cuda" => Ok(Box::new(CudaPtxBackend::init(0)?)),
         "vulkan" => Ok(Box::new(VulkanBackend::init()?)),
+        "cpu" => Ok(Box::new(CpuSimdBackend::init(cpu_threads)?)),
         "auto" => match CudaPtxBackend::init(0) {
             Ok(b) => Ok(Box::new(b)),
             Err(cuda_err) => {
                 eprintln!("[airlith] NVIDIA CUDA driver not active ({cuda_err}); probing multi-vendor Vulkan SPIR-V...");
                 match VulkanBackend::init() {
                     Ok(v) => Ok(Box::new(v)),
-                    Err(vk_err) => Err(format!(
-                        "No GPU backend available (cuda: {cuda_err}; vulkan: {vk_err})"
-                    )),
+                    Err(vk_err) => {
+                        if allow_cpu_fallback {
+                            eprintln!(
+                                "[airlith] WARNING: No GPU backend active (cuda: {cuda_err}; vulkan: {vk_err}); --allow-cpu-fallback enabled -> initializing pure-Rust SIMD CPU backend!"
+                            );
+                            Ok(Box::new(CpuSimdBackend::init(cpu_threads)?))
+                        } else {
+                            Err(format!(
+                                "No GPU backend available (cuda: {cuda_err}; vulkan: {vk_err}). Pass --backend cpu or --allow-cpu-fallback to run on CPU SIMD."
+                            ))
+                        }
+                    }
                 }
             }
         },
-        other => Err(format!("Unknown --backend {other:?} (expected auto|cuda|vulkan)")),
+        other => Err(format!(
+            "Unknown --backend {other:?} (expected auto|cuda|vulkan|cpu)"
+        )),
     }
 }
 
@@ -245,28 +369,109 @@ fn save_tq4_cache(path: &Path, items: &[(String, Vec<u8>, Vec<u8>)]) -> Result<(
     std::fs::rename(&tmp, path).map_err(|e| format!("rename tq4: {e}"))
 }
 
+fn resolve_airpack_path(model_path: &Path) -> Option<PathBuf> {
+    if model_path.is_file()
+        && model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("airpack"))
+            .unwrap_or(false)
+    {
+        return Some(model_path.to_path_buf());
+    }
+    if model_path.is_dir() {
+        let p = model_path.join("model.airpack");
+        if p.is_file() && !model_path.join("architecture.airgraph").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Appends guidance (JSON Schema / Tool prompt) to an existing leading system/developer message
+/// rather than prepending at index 0, so large static SOC system prompts keep 100% of their
+/// leading Radix prefix cache blocks!
+pub fn append_system_guidance(msgs: &mut Vec<(String, String)>, guidance: &str) {
+    if let Some((role, content)) = msgs.first_mut() {
+        if role == "system" || role == "developer" {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(guidance);
+            return;
+        }
+    }
+    msgs.insert(0, ("system".to_string(), guidance.to_string()));
+}
+
 impl AirlithEngine {
-    pub fn load(model_dir: &Path, cache_dir: &Path, opts: &LoadOptions) -> Result<Self, String> {
-        let max_batch_size = opts.max_batch_size.clamp(1, MAX_BATCH_SIZE);
-        let max_seq_len = opts.max_seq_len;
-        let quant_mode = opts.quant_mode;
+    pub fn load(model_path: &Path, cache_dir: &Path, opts: &LoadOptions) -> Result<Self, String> {
         let t0 = Instant::now();
-        let mut backend = init_backend(&opts.backend_pref)?;
+        let mut backend = init_backend(&opts.backend_pref, opts.allow_cpu_fallback, opts.cpu_threads)?;
         let binfo = backend.info().clone();
+        let is_cpu = binfo.backend_kind == "cpu-simd";
+        let max_batch_size = if is_cpu {
+            opts.max_batch_size.clamp(1, MAX_BATCH_SIZE)
+        } else {
+            opts.max_batch_size.clamp(1, MAX_BATCH_SIZE)
+        };
+        let max_seq_len = opts.max_seq_len;
+
         eprintln!(
-            "[airlith] Driver-Direct GPU init (ZERO SDK!): vendor={} backend={} device={} (arch={}, driver={})",
+            "[airlith] Driver-Direct backend init (ZERO SDK!): vendor={} backend={} device={} (arch={}, driver={})",
             binfo.vendor, binfo.backend_kind, binfo.device_name, binfo.arch_tag, binfo.driver_info
         );
 
-        let cart_path = {
-            let p = model_dir.join("architecture.airgraph");
-            if p.exists() { p } else { model_dir.join("architecture.tgraph") }
-        };
-        let (cartridge, crypto_integrity_verified) =
-            AirGraphCartridge::load_and_verify(&cart_path, opts.signing_key.as_deref())?;
+        let airpack_opt = resolve_airpack_path(model_path);
+        let mut airpack_store: Option<AirPackStore> = None;
+        let (cartridge, tokenizer, crypto_integrity_verified, quant_mode, airpack_loaded) =
+            if let Some(ref pack_path) = airpack_opt {
+                let mut store = AirPackStore::open_and_verify(pack_path, &opts.trust)?;
+                let cart_raw = store.read_entry_verified("airgraph", "__airgraph__")?;
+                let cart_str = std::str::from_utf8(&cart_raw)
+                    .map_err(|e| format!("Invalid UTF-8 in .airpack cartridge: {e}"))?;
+                // Inner structural/safety verification (outer .airpack manifest already authenticated all sections)
+                let (cart, _) =
+                    AirGraphCartridge::parse_and_verify(cart_str, None, &TrustPolicy::default())?;
+                let tok_raw = store.read_entry_verified("tokenizer", "__tokenizer__")?;
+                let tok_str = std::str::from_utf8(&tok_raw)
+                    .map_err(|e| format!("Invalid UTF-8 in .airpack tokenizer: {e}"))?;
+                let tok = BpeTokenizer::from_str(tok_str)?;
+                let pack_quant = if store.manifest.quant_mode == "bf16" {
+                    QuantMode::Bf16
+                } else {
+                    QuantMode::Int4
+                };
+                let verified = store.crypto_verified;
+                eprintln!(
+                    "[airlith] Loaded self-contained signed .airpack `{}` (quant={}, entries={}, crypto_verified={})",
+                    pack_path.display(),
+                    pack_quant.as_str(),
+                    store.manifest.entries.len(),
+                    verified
+                );
+                airpack_store = Some(store);
+                (cart, tok, verified, pack_quant, true)
+            } else {
+                let cart_path = {
+                    let p = model_path.join("architecture.airgraph");
+                    if p.exists() {
+                        p
+                    } else {
+                        model_path.join("architecture.tgraph")
+                    }
+                };
+                let (cart, verified) = AirGraphCartridge::load_and_verify(&cart_path, &opts.trust)?;
+                let tok_path = model_path.join(&cart.tokenizer_file);
+                let tok = BpeTokenizer::load(&tok_path)?;
+                (cart, tok, verified, opts.quant_mode, false)
+            };
+
         eprintln!(
-            "[airlith] Verified non-Turing-complete cartridge ({}, crypto_verified={}): {} ({} ops, template={}, head_dims={:?}, kv_layers={}, sha256={})",
+            "[airlith] Verified non-Turing-complete cartridge ({}, task={}, bidir={}, crypto_verified={}): {} ({} ops, template={}, head_dims={:?}, kv_layers={}, sha256={})",
             cartridge.schema,
+            cartridge.task,
+            cartridge.bidirectional,
             crypto_integrity_verified,
             cartridge.model_type,
             cartridge.ops.len(),
@@ -276,10 +481,7 @@ impl AirlithEngine {
             &cartridge.graph_sha256[..16]
         );
 
-        let tok_path = model_dir.join(&cartridge.tokenizer_file);
-        let tokenizer = BpeTokenizer::load(&tok_path)?;
-
-        // 1. Synthesize native GPU IR (PTX 8.0 or SPIR-V 1.3 with BF16 KV cache!)
+        // 1. Synthesize native kernels (PTX 8.0, SPIR-V 1.3, or CPU SIMD)
         let head_dims_u32: Vec<u32> = cartridge
             .dims
             .unique_head_dims
@@ -289,7 +491,7 @@ impl AirlithEngine {
         let (ir_bytes, ir_filename, compile_ms) =
             backend.synthesize_and_compile(&head_dims_u32)?;
         eprintln!(
-            "[airlith] Synthesized {} bytes ({}) for head_dims={:?} -> host driver compiled in {:.1}ms",
+            "[airlith] Synthesized {} bytes ({}) for head_dims={:?} in {:.1}ms",
             ir_bytes.len(),
             ir_filename,
             head_dims_u32,
@@ -300,10 +502,8 @@ impl AirlithEngine {
         let _ = std::fs::create_dir_all(&airlith_cache);
         let _ = std::fs::write(airlith_cache.join(ir_filename), &ir_bytes);
 
-        // 2. Load weights with zero-copy mmap host PLE + persistent .tq4 quantized cache!
+        // 2. Collect all required tensors across ops
         let w_t0 = Instant::now();
-        let mut st = SafeTensorsStore::open(model_dir, &cartridge.weights_file)?;
-
         let host_embed_threshold: usize = std::env::var("AIRLITH_HOST_EMBED_MB")
             .or_else(|_| std::env::var("TESSERA_HOST_EMBED_MB"))
             .ok()
@@ -325,17 +525,27 @@ impl AirlithEngine {
                     embed_only_candidates.insert(weight.clone());
                     all_names.push(weight.clone());
                 }
+                TileOp::PosEmbedAdd { pos_weight, type_weight, .. } => {
+                    gpu_bf16_required.insert(pos_weight.clone());
+                    all_names.push(pos_weight.clone());
+                    if let Some(tw) = type_weight {
+                        gpu_bf16_required.insert(tw.clone());
+                        all_names.push(tw.clone());
+                    }
+                }
                 TileOp::FusedRMSNorm { weight: Some(w), .. } => {
                     gpu_bf16_required.insert(w.clone());
                     all_names.push(w.clone());
                 }
-                TileOp::TileGEMM {
-                    weight,
-                    bias,
-                    out_dim,
-                    in_dim,
-                    ..
-                } => {
+                TileOp::LayerNorm { weight, bias, .. } => {
+                    gpu_bf16_required.insert(weight.clone());
+                    all_names.push(weight.clone());
+                    if let Some(b) = bias {
+                        gpu_bf16_required.insert(b.clone());
+                        all_names.push(b.clone());
+                    }
+                }
+                TileOp::TileGEMM { weight, bias, out_dim, in_dim, .. } => {
                     if quant_mode == QuantMode::Int4 && (*in_dim % 32 == 0) {
                         q4_needed.insert(weight.clone(), (*out_dim, *in_dim));
                     } else {
@@ -347,11 +557,7 @@ impl AirlithEngine {
                         all_names.push(b.clone());
                     }
                 }
-                TileOp::ElemScale {
-                    weight,
-                    scalar_weight,
-                    ..
-                } => {
+                TileOp::ElemScale { weight, scalar_weight, .. } => {
                     if let Some(w) = weight {
                         gpu_bf16_required.insert(w.clone());
                         all_names.push(w.clone());
@@ -360,10 +566,7 @@ impl AirlithEngine {
                         scalar_names.insert(sw.clone());
                     }
                 }
-                TileOp::MoERouter {
-                    per_expert_scale: Some(w),
-                    ..
-                } => {
+                TileOp::MoERouter { per_expert_scale: Some(w), .. } => {
                     gpu_bf16_required.insert(w.clone());
                     all_names.push(w.clone());
                 }
@@ -403,144 +606,206 @@ impl AirlithEngine {
         all_names.dedup();
 
         let mut scalar_weights: HashMap<String, f32> = HashMap::new();
-        for sw in &scalar_names {
-            scalar_weights.insert(sw.clone(), st.read_scalar_f32(sw)?);
-        }
-
-        // Check persistent .tq4 quantized weight cache (skips BF16 read + CPU quantize on warm boots!)
-        let tq4_path = airlith_cache.join(format!("weights-q4-{}.tq4", &cartridge.graph_sha256[..16]));
-        let mut cached_tq4: Option<HashMap<String, (Vec<u8>, Vec<u8>)>> =
-            if opts.weight_cache_enabled && quant_mode == QuantMode::Int4 && !q4_needed.is_empty() {
-                load_tq4_cache(&tq4_path).filter(|m| {
-                    q4_needed.iter().all(|(k, &(od, id))| {
-                        m.get(k)
-                            .map(|(qs, sc)| qs.len() == od * (id / 2) && sc.len() == od * (id / 32) * 4)
-                            .unwrap_or(false)
-                    })
-                })
-            } else {
-                None
-            };
-        let weight_cache_hit = cached_tq4.is_some();
-        if weight_cache_hit {
-            eprintln!(
-                "[airlith] TQ4_WEIGHT_CACHE_HIT loading {} pre-quantized Q4 tensors from {}",
-                q4_needed.len(),
-                tq4_path.display()
-            );
-        }
-
         let mut bf16_weights: HashMap<String, GpuBuf> = HashMap::new();
         let mut host_bf16_tables: HashMap<String, HostEmbedData> = HashMap::new();
         let mut linear_weights: HashMap<String, WeightRef> = HashMap::new();
-        let mut tq4_to_save: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut vram_linear_bytes = 0usize;
         let mut vram_other_bytes = 0usize;
         let mut host_offload_bytes = 0usize;
         let mut host_embed_mmap = false;
         let mut quant_ms = 0.0f64;
+        let weight_cache_hit: bool;
 
-        for name in all_names {
-            let is_embed = embed_only_candidates.contains(&name);
-            let must_gpu_bf16 = gpu_bf16_required.contains(&name);
-            let is_q4 = q4_needed.contains_key(&name);
+        if let Some(ref mut pack) = airpack_store {
+            // Fast self-contained `.airpack` loading path (ZERO SafeTensors required, 0 ms quantization!)
+            weight_cache_hit = true;
+            for sw in &scalar_names {
+                scalar_weights.insert(sw.clone(), pack.read_scalar_f32(sw)?);
+            }
+            for name in all_names {
+                let is_embed = embed_only_candidates.contains(&name);
+                let must_gpu_bf16 = gpu_bf16_required.contains(&name);
+                let is_q4 = q4_needed.contains_key(&name);
 
-            // Fast zero-copy mmap path for gigantic host-offloaded PLE tables (>1.5 GiB)!
-            if is_embed && !must_gpu_bf16 && !is_q4 {
-                let (_dt, raw_len) = st.tensor_meta(&name)?;
-                if raw_len > host_embed_threshold {
-                    if let Some(mm) = st.mmap_tensor_bf16(&name)? {
-                        host_offload_bytes += raw_len;
-                        host_embed_mmap = true;
-                        eprintln!(
-                            "[airlith] Zero-copy mmap PLE table `{}` ({:.1} MiB BF16 -> 0 VRAM, 0 heap copy!)",
-                            name,
-                            raw_len as f64 / (1024.0 * 1024.0)
-                        );
-                        host_bf16_tables.insert(name, HostEmbedData::Mmap(mm));
-                        continue;
-                    } else {
-                        let bytes = st.read_tensor_bf16(&name)?;
-                        host_offload_bytes += bytes.len();
-                        host_bf16_tables.insert(name, HostEmbedData::Owned(bytes));
-                        continue;
+                if is_embed && !must_gpu_bf16 && !is_q4 {
+                    if let Some(raw_len) = pack.entry_len("bf16", &name) {
+                        if raw_len > host_embed_threshold {
+                            let mm = pack.mmap_bf16_verified(&name)?;
+                            host_offload_bytes += raw_len;
+                            host_embed_mmap = true;
+                            eprintln!(
+                                "[airlith] Zero-copy .airpack mmap PLE table `{}` ({:.1} MiB BF16 -> 0 VRAM!)",
+                                name,
+                                raw_len as f64 / (1024.0 * 1024.0)
+                            );
+                            host_bf16_tables.insert(name, HostEmbedData::Mmap(mm));
+                            continue;
+                        }
                     }
                 }
-            }
 
-            // Fast .tq4 cache path: skip reading BF16 safetensors if only Q4 is needed!
-            if is_q4 && !must_gpu_bf16 && !is_embed {
-                if let Some(ref mut cmap) = cached_tq4 {
-                    if let Some((qs, sc)) = cmap.remove(&name) {
+                if must_gpu_bf16 || is_embed {
+                    let bytes = pack.read_entry_verified("bf16", &name)?;
+                    let buf = backend.alloc(bytes.len())?;
+                    backend.copy_htod(buf, &bytes)?;
+                    bf16_weights.insert(name.clone(), buf);
+                    if !is_q4 {
+                        linear_weights.insert(name.clone(), WeightRef::Bf16(buf));
+                    }
+                    vram_other_bytes += bytes.len();
+                }
+
+                if is_q4 {
+                    if pack.has_entry("q4_qs", &name) && pack.has_entry("q4_scales", &name) {
+                        let qs = pack.read_entry_verified("q4_qs", &name)?;
+                        let sc = pack.read_entry_verified("q4_scales", &name)?;
                         let qs_buf = backend.alloc(qs.len())?;
                         backend.copy_htod(qs_buf, &qs)?;
                         let sc_buf = backend.alloc(sc.len())?;
                         backend.copy_htod(sc_buf, &sc)?;
                         vram_linear_bytes += qs.len() + sc.len();
                         linear_weights.insert(name, WeightRef::Q4 { qs: qs_buf, scales: sc_buf });
-                        continue;
+                    } else {
+                        // Fallback if .airpack was packed in BF16
+                        let bytes = pack.read_entry_verified("bf16", &name)?;
+                        let buf = backend.alloc(bytes.len())?;
+                        backend.copy_htod(buf, &bytes)?;
+                        vram_linear_bytes += bytes.len();
+                        linear_weights.insert(name, WeightRef::Bf16(buf));
                     }
                 }
             }
-
-            let bytes = st.read_tensor_bf16(&name)?;
-            if must_gpu_bf16 || is_embed {
-                let buf = backend.alloc(bytes.len())?;
-                backend.copy_htod(buf, &bytes)?;
-                bf16_weights.insert(name.clone(), buf);
-                if !is_q4 {
-                    linear_weights.insert(name.clone(), WeightRef::Bf16(buf));
-                }
-                vram_other_bytes += bytes.len();
+        } else {
+            // Standard SafeTensors directory path (+ persistent .tq4 warm cache & zero-copy mmap PLE)
+            let mut st = SafeTensorsStore::open(model_path, &cartridge.weights_file)?;
+            for sw in &scalar_names {
+                scalar_weights.insert(sw.clone(), st.read_scalar_f32(sw)?);
             }
 
-            if let Some(&(out_dim, in_dim)) = q4_needed.get(&name) {
-                let (qs_bytes, scales_bytes) = if let Some(ref mut cmap) = cached_tq4 {
-                    if let Some(pair) = cmap.remove(&name) {
-                        pair
+            let tq4_path = airlith_cache.join(format!("weights-q4-{}.tq4", &cartridge.graph_sha256[..16]));
+            let mut cached_tq4: Option<HashMap<String, (Vec<u8>, Vec<u8>)>> =
+                if opts.weight_cache_enabled && quant_mode == QuantMode::Int4 && !q4_needed.is_empty() {
+                    load_tq4_cache(&tq4_path).filter(|m| {
+                        q4_needed.iter().all(|(k, &(od, id))| {
+                            m.get(k)
+                                .map(|(qs, sc)| qs.len() == od * (id / 2) && sc.len() == od * (id / 32) * 4)
+                                .unwrap_or(false)
+                        })
+                    })
+                } else {
+                    None
+                };
+            weight_cache_hit = cached_tq4.is_some();
+            if weight_cache_hit {
+                eprintln!(
+                    "[airlith] TQ4_WEIGHT_CACHE_HIT loading {} pre-quantized Q4 tensors from {}",
+                    q4_needed.len(),
+                    tq4_path.display()
+                );
+            }
+
+            let mut tq4_to_save: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
+            for name in all_names {
+                let is_embed = embed_only_candidates.contains(&name);
+                let must_gpu_bf16 = gpu_bf16_required.contains(&name);
+                let is_q4 = q4_needed.contains_key(&name);
+
+                if is_embed && !must_gpu_bf16 && !is_q4 {
+                    let (_dt, raw_len) = st.tensor_meta(&name)?;
+                    if raw_len > host_embed_threshold {
+                        if let Some(mm) = st.mmap_tensor_bf16(&name)? {
+                            host_offload_bytes += raw_len;
+                            host_embed_mmap = true;
+                            eprintln!(
+                                "[airlith] Zero-copy mmap PLE table `{}` ({:.1} MiB BF16 -> 0 VRAM, 0 heap copy!)",
+                                name,
+                                raw_len as f64 / (1024.0 * 1024.0)
+                            );
+                            host_bf16_tables.insert(name, HostEmbedData::Mmap(mm));
+                            continue;
+                        } else {
+                            let bytes = st.read_tensor_bf16(&name)?;
+                            host_offload_bytes += bytes.len();
+                            host_bf16_tables.insert(name, HostEmbedData::Owned(bytes));
+                            continue;
+                        }
+                    }
+                }
+
+                if is_q4 && !must_gpu_bf16 && !is_embed {
+                    if let Some(ref mut cmap) = cached_tq4 {
+                        if let Some((qs, sc)) = cmap.remove(&name) {
+                            let qs_buf = backend.alloc(qs.len())?;
+                            backend.copy_htod(qs_buf, &qs)?;
+                            let sc_buf = backend.alloc(sc.len())?;
+                            backend.copy_htod(sc_buf, &sc)?;
+                            vram_linear_bytes += qs.len() + sc.len();
+                            linear_weights.insert(name, WeightRef::Q4 { qs: qs_buf, scales: sc_buf });
+                            continue;
+                        }
+                    }
+                }
+
+                let bytes = st.read_tensor_bf16(&name)?;
+                if must_gpu_bf16 || is_embed {
+                    let buf = backend.alloc(bytes.len())?;
+                    backend.copy_htod(buf, &bytes)?;
+                    bf16_weights.insert(name.clone(), buf);
+                    if !is_q4 {
+                        linear_weights.insert(name.clone(), WeightRef::Bf16(buf));
+                    }
+                    vram_other_bytes += bytes.len();
+                }
+
+                if let Some(&(out_dim, in_dim)) = q4_needed.get(&name) {
+                    let (qs_bytes, scales_bytes) = if let Some(ref mut cmap) = cached_tq4 {
+                        if let Some(pair) = cmap.remove(&name) {
+                            pair
+                        } else {
+                            let qt0 = Instant::now();
+                            let q4 = quantize_bf16_to_q4_g32(&bytes, out_dim, in_dim);
+                            quant_ms += qt0.elapsed().as_secs_f64() * 1000.0;
+                            (q4.qs_bytes, q4.scales_bytes)
+                        }
                     } else {
                         let qt0 = Instant::now();
                         let q4 = quantize_bf16_to_q4_g32(&bytes, out_dim, in_dim);
                         quant_ms += qt0.elapsed().as_secs_f64() * 1000.0;
                         (q4.qs_bytes, q4.scales_bytes)
+                    };
+
+                    let qs_buf = backend.alloc(qs_bytes.len())?;
+                    backend.copy_htod(qs_buf, &qs_bytes)?;
+                    let sc_buf = backend.alloc(scales_bytes.len())?;
+                    backend.copy_htod(sc_buf, &scales_bytes)?;
+                    vram_linear_bytes += qs_bytes.len() + scales_bytes.len();
+                    if opts.weight_cache_enabled && !weight_cache_hit {
+                        tq4_to_save.push((name.clone(), qs_bytes, scales_bytes));
                     }
-                } else {
-                    let qt0 = Instant::now();
-                    let q4 = quantize_bf16_to_q4_g32(&bytes, out_dim, in_dim);
-                    quant_ms += qt0.elapsed().as_secs_f64() * 1000.0;
-                    (q4.qs_bytes, q4.scales_bytes)
-                };
-
-                let qs_buf = backend.alloc(qs_bytes.len())?;
-                backend.copy_htod(qs_buf, &qs_bytes)?;
-                let sc_buf = backend.alloc(scales_bytes.len())?;
-                backend.copy_htod(sc_buf, &scales_bytes)?;
-                vram_linear_bytes += qs_bytes.len() + scales_bytes.len();
-                if opts.weight_cache_enabled && !weight_cache_hit {
-                    tq4_to_save.push((name.clone(), qs_bytes, scales_bytes));
+                    linear_weights.insert(name, WeightRef::Q4 { qs: qs_buf, scales: sc_buf });
                 }
-                linear_weights.insert(name, WeightRef::Q4 { qs: qs_buf, scales: sc_buf });
             }
-        }
 
-        if opts.weight_cache_enabled && !weight_cache_hit && !tq4_to_save.is_empty() {
-            let st0 = Instant::now();
-            match save_tq4_cache(&tq4_path, &tq4_to_save) {
-                Ok(()) => eprintln!(
-                    "[airlith] Saved persistent .tq4 weight cache ({} tensors, {:.1} MiB) in {:.2}s",
-                    tq4_to_save.len(),
-                    vram_linear_bytes as f64 / (1024.0 * 1024.0),
-                    st0.elapsed().as_secs_f64()
-                ),
-                Err(e) => eprintln!("[airlith] Note: skipping .tq4 weight cache write ({e})"),
+            if opts.weight_cache_enabled && !weight_cache_hit && !tq4_to_save.is_empty() {
+                let st0 = Instant::now();
+                match save_tq4_cache(&tq4_path, &tq4_to_save) {
+                    Ok(()) => eprintln!(
+                        "[airlith] Saved persistent .tq4 weight cache ({} tensors, {:.1} MiB) in {:.2}s",
+                        tq4_to_save.len(),
+                        vram_linear_bytes as f64 / (1024.0 * 1024.0),
+                        st0.elapsed().as_secs_f64()
+                    ),
+                    Err(e) => eprintln!("[airlith] Note: skipping .tq4 weight cache write ({e})"),
+                }
             }
         }
 
         eprintln!(
-            "[airlith] Weights ready in {:.2}s (quant_ms={:.1}, cache_hit={}, q4={:.1} MiB, gpu_bf16={:.1} MiB, host_ple={:.1} MiB mmap={})",
+            "[airlith] Weights ready in {:.2}s (quant_ms={:.1}, cache_hit={}, airpack={}, q4={:.1} MiB, bf16={:.1} MiB, host_ple={:.1} MiB mmap={})",
             w_t0.elapsed().as_secs_f64(),
             quant_ms,
             weight_cache_hit,
+            airpack_loaded,
             vram_linear_bytes as f64 / (1024.0 * 1024.0),
             vram_other_bytes as f64 / (1024.0 * 1024.0),
             host_offload_bytes as f64 / (1024.0 * 1024.0),
@@ -560,15 +825,19 @@ impl AirlithEngine {
         };
 
         let max_blocks_per_seq = (max_seq_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+        let default_blocks = if cartridge.is_embedding() {
+            max_blocks_per_seq.max(2)
+        } else {
+            max_batch_size * max_blocks_per_seq
+        };
         let total_kv_blocks = opts
             .kv_cache_blocks
-            .unwrap_or(max_batch_size * max_blocks_per_seq)
+            .unwrap_or(default_blocks)
             .max(max_blocks_per_seq);
         let mut k_pools = Vec::with_capacity(d.kv_layers.len());
         let mut v_pools = Vec::with_capacity(d.kv_layers.len());
         let mut total_kv_bytes = 0usize;
         for spec in &d.kv_layers {
-            // BF16 KV cache = 2 bytes/element (2x smaller VRAM & 2x higher decode KV bandwidth!)
             let pool_bytes = total_kv_blocks * KV_BLOCK_SIZE * spec.kv_dim * 2;
             k_pools.push(backend.alloc(pool_bytes)?);
             v_pools.push(backend.alloc(pool_bytes)?);
@@ -585,50 +854,72 @@ impl AirlithEngine {
         backend.copy_htod(block_table_gpu, bt_bytes)?;
 
         eprintln!(
-            "[airlith] Dynamic BF16 Radix PagedAttention pool: {} physical blocks ({} tok capacity) x {} KV layers = {:.1} MiB VRAM (2x compact!)",
+            "[airlith] Dynamic BF16 Radix PagedAttention pool: {} physical blocks ({} tok capacity) x {} KV layers = {:.1} MiB (2x compact!)",
             total_kv_blocks,
             total_kv_blocks * KV_BLOCK_SIZE,
             d.kv_layers.len(),
             total_kv_bytes as f64 / (1024.0 * 1024.0)
         );
 
-        // 4. Hardware-in-the-Loop 2-Shape Micro-Autotuner
-        let cache_file = airlith_cache.join(format!(
-            "autotune-v6-{}-{}-{}-{}.json",
-            quant_mode.as_str(),
-            binfo.backend_kind,
-            binfo.arch_tag,
-            &cartridge.graph_sha256[..12]
-        ));
-
+        // 4. Hardware-in-the-Loop 2-Shape Micro-Autotuner (instant on CPU backend!)
         let candidates = backend.gemv_candidates(quant_mode);
-        let (wide_cfg, narrow_cfg, autotune) = if let Ok(raw) = std::fs::read_to_string(&cache_file) {
-            if let Ok(cached) = serde_json::from_str::<AutotuneResult>(&raw) {
-                let w_opt = candidates
-                    .iter()
-                    .find(|c| c.id == cached.winner_id && c.name == cached.winner_name)
-                    .copied();
-                let n_opt = candidates
-                    .iter()
-                    .find(|c| c.id == cached.narrow_winner_id && c.name == cached.narrow_winner_name)
-                    .copied();
-                if let (Some(w_cfg), Some(n_cfg)) = (w_opt, n_opt) {
-                    eprintln!(
-                        "[airlith] AUTOTUNE_CACHE_HIT wide={} narrow={} ({:.4} ms, {:.2}x)",
-                        cached.winner_name,
-                        cached.narrow_winner_name,
-                        cached.winner_ms,
-                        cached.speedup_x
-                    );
-                    (w_cfg, n_cfg, cached)
+        let (wide_cfg, narrow_cfg, autotune) = if is_cpu || candidates.len() <= 1 {
+            let c0 = candidates[0];
+            let res = AutotuneResult {
+                vendor: binfo.vendor.clone(),
+                backend_kind: binfo.backend_kind.clone(),
+                quant_mode: quant_mode.as_str().to_string(),
+                gpu_name: binfo.device_name.clone(),
+                arch_tag: binfo.arch_tag.clone(),
+                driver_info: binfo.driver_info.clone(),
+                graph_sha256: cartridge.graph_sha256.clone(),
+                winner_id: c0.id,
+                winner_name: c0.name.to_string(),
+                narrow_winner_id: c0.id,
+                narrow_winner_name: c0.name.to_string(),
+                winner_ms: 0.0,
+                baseline_ms: 0.0,
+                speedup_x: 1.0,
+                max_abs_err: 0.0,
+                candidates_tested: candidates.len(),
+            };
+            (c0, c0, res)
+        } else {
+            let cache_file = airlith_cache.join(format!(
+                "autotune-v6-{}-{}-{}-{}.json",
+                quant_mode.as_str(),
+                binfo.backend_kind,
+                binfo.arch_tag,
+                &cartridge.graph_sha256[..12]
+            ));
+            if let Ok(raw) = std::fs::read_to_string(&cache_file) {
+                if let Ok(cached) = serde_json::from_str::<AutotuneResult>(&raw) {
+                    let w_opt = candidates
+                        .iter()
+                        .find(|c| c.id == cached.winner_id && c.name == cached.winner_name)
+                        .copied();
+                    let n_opt = candidates
+                        .iter()
+                        .find(|c| c.id == cached.narrow_winner_id && c.name == cached.narrow_winner_name)
+                        .copied();
+                    if let (Some(w_cfg), Some(n_cfg)) = (w_opt, n_opt) {
+                        eprintln!(
+                            "[airlith] AUTOTUNE_CACHE_HIT wide={} narrow={} ({:.4} ms, {:.2}x)",
+                            cached.winner_name,
+                            cached.narrow_winner_name,
+                            cached.winner_ms,
+                            cached.speedup_x
+                        );
+                        (w_cfg, n_cfg, cached)
+                    } else {
+                        Self::run_autotuner(backend.as_ref(), quant_mode, &cartridge, &linear_weights, &bufs, &cache_file)?
+                    }
                 } else {
                     Self::run_autotuner(backend.as_ref(), quant_mode, &cartridge, &linear_weights, &bufs, &cache_file)?
                 }
             } else {
                 Self::run_autotuner(backend.as_ref(), quant_mode, &cartridge, &linear_weights, &bufs, &cache_file)?
             }
-        } else {
-            Self::run_autotuner(backend.as_ref(), quant_mode, &cartridge, &linear_weights, &bufs, &cache_file)?
         };
 
         backend.set_active_gemv(wide_cfg, narrow_cfg)?;
@@ -662,6 +953,17 @@ impl AirlithEngine {
                         ));
                     }
                 }
+                TileOp::PosEmbedAdd { inout, pos_weight, type_weight, dim } => {
+                    all_compiled.push((
+                        CompiledOp::PosEmbedAdd {
+                            inout: bufs[inout],
+                            pos_weight: bf16_weights[pos_weight],
+                            type_weight: type_weight.as_ref().map(|w| bf16_weights[w]),
+                            dim: dim.unwrap_or(d.hidden_size) as u32,
+                        },
+                        false,
+                    ));
+                }
                 TileOp::FusedRMSNorm { out, input, weight, eps, weight_offset, dim, num_heads } => {
                     all_compiled.push((
                         CompiledOp::FusedRMSNorm {
@@ -672,6 +974,19 @@ impl AirlithEngine {
                             eps: *eps,
                             weight_offset: *weight_offset,
                             num_heads: *num_heads as u32,
+                        },
+                        false,
+                    ));
+                }
+                TileOp::LayerNorm { out, input, weight, bias, eps, dim } => {
+                    all_compiled.push((
+                        CompiledOp::LayerNorm {
+                            out: bufs[out],
+                            input: bufs[input],
+                            weight: bf16_weights[weight],
+                            bias: bias.as_ref().map(|b| bf16_weights[b]),
+                            n: dim.unwrap_or(d.hidden_size) as u32,
+                            eps: *eps,
                         },
                         false,
                     ));
@@ -765,6 +1080,16 @@ impl AirlithEngine {
                         false,
                     ));
                 }
+                TileOp::ElemAct { inout, size, act } => {
+                    all_compiled.push((
+                        CompiledOp::ElemAct {
+                            inout: bufs[inout],
+                            size: *size as u32,
+                            act: ActKind::from_str(act),
+                        },
+                        false,
+                    ));
+                }
                 TileOp::ResidualAdd { inout, addend, size, alpha, beta } => {
                     all_compiled.push((
                         CompiledOp::ResidualAdd {
@@ -851,92 +1176,176 @@ impl AirlithEngine {
             }
         }
 
-        let mut head_start = all_compiled.len();
-        if let Some(lm_pos) = all_compiled.iter().rposition(|(_, is_log)| *is_log) {
-            head_start = lm_pos;
-            if lm_pos > 0 && matches!(all_compiled[lm_pos - 1].0, CompiledOp::FusedRMSNorm { .. }) {
-                head_start = lm_pos - 1;
-            }
-        }
-        let raw_layer_ops: Vec<CompiledOp> = all_compiled[..head_start]
-            .iter()
-            .map(|(op, _)| op.clone())
-            .collect();
+        let (exec_mode, logits_buf, embed_plan, fused_res_norm, fused_mlp) =
+            if cartridge.is_embedding() {
+                let raw_ops: Vec<CompiledOp> = all_compiled.into_iter().map(|(op, _)| op).collect();
+                let out_name = cartridge
+                    .output_buffer
+                    .as_deref()
+                    .unwrap_or_else(|| if bufs.contains_key("embed_out") { "embed_out" } else if bufs.contains_key("h_norm") { "h_norm" } else { "x" });
+                let out_buf = *bufs
+                    .get(out_name)
+                    .ok_or_else(|| format!("Embedding output_buffer {out_name:?} not found in cartridge buffers"))?;
+                let out_dim = cartridge
+                    .buffers
+                    .get(out_name)
+                    .copied()
+                    .unwrap_or(d.hidden_size);
+                let x_buf = bufs["x"];
+                let q_buf = bufs.get("q").copied();
+                let q_dim = cartridge.buffers.get("q").copied().unwrap_or(d.num_heads * d.head_dim);
 
-        let mut layer_ops: Vec<CompiledOp> = Vec::with_capacity(raw_layer_ops.len());
-        let mut fused_res_norm = 0usize;
-        let mut fused_mlp = 0usize;
-        let mut idx = 0usize;
-        while idx < raw_layer_ops.len() {
-            if idx + 2 < raw_layer_ops.len() {
-                if let (
-                    CompiledOp::TileGEMM { out: g_out, input: x1, weight: wg, bias: None, out_dim: od1, in_dim: id1 },
-                    CompiledOp::TileGEMM { out: u_out, input: x2, weight: wu, bias: None, out_dim: od2, in_dim: id2 },
-                    CompiledOp::GatedAct { out: s_out, gate: sg, up: su, size, act },
-                ) = (&raw_layer_ops[idx], &raw_layer_ops[idx + 1], &raw_layer_ops[idx + 2]) {
-                    let quant_compat = match (wg, wu) {
-                        (WeightRef::Q4 { .. }, WeightRef::Q4 { .. }) => *id1 % 32 == 0,
-                        (WeightRef::Bf16(_), WeightRef::Bf16(_)) => *id1 % 8 == 0,
-                        _ => false,
-                    };
-                    if quant_compat && x1 == x2 && od1 == od2 && id1 == id2 && sg == g_out && su == u_out && size == od1 {
-                        layer_ops.push(CompiledOp::FusedGateUpAct {
-                            out: *s_out,
-                            input: *x1,
-                            w_gate: *wg,
-                            w_up: *wu,
-                            out_dim: *od1,
-                            in_dim: *id1,
-                            act: *act,
-                        });
-                        fused_mlp += 1;
-                        idx += 3;
-                        continue;
+                // Partition ops into embed_ops, per-layer (pre_attn incl. KVWrite, post_attn), and final_ops!
+                let embed_ops;
+                let mut layers: Vec<(Vec<CompiledOp>, Vec<CompiledOp>)> = Vec::new();
+                let mut final_ops = Vec::new();
+
+                // Find indices of every KVCacheWritePaged and PagedAttn to cleanly bracket layers
+                let kv_indices: Vec<usize> = raw_ops
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, op)| matches!(op, CompiledOp::KVCacheWritePaged { .. }).then_some(i))
+                    .collect();
+
+                if kv_indices.is_empty() {
+                    embed_ops = raw_ops.clone();
+                } else {
+                    // Find start of first layer (first norm or TileGEMM after initial embed/pos/embed-norm)
+                    let mut layer0_start = 0usize;
+                    while layer0_start < kv_indices[0] {
+                        match &raw_ops[layer0_start] {
+                            CompiledOp::EmbedLookup { .. } | CompiledOp::PosEmbedAdd { .. } => {
+                                layer0_start += 1;
+                            }
+                            // BERT has an embedding LayerNorm whose out == "x" and input == "x"
+                            CompiledOp::LayerNorm { out, input, .. } if *out == x_buf && *input == x_buf => {
+                                layer0_start += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    embed_ops = raw_ops[..layer0_start].to_vec();
+
+                    // Split layers: each layer ends right after its last ResidualAdd/LayerNorm/ElemScale before the next layer's Q/K norm/proj
+                    let mut layer_starts = vec![layer0_start];
+                    for w in kv_indices.windows(2) {
+                        let kv_prev = w[0];
+                        let kv_next = w[1];
+                        // Look backward from kv_next for the last ResidualAdd/LayerNorm(out=x) after kv_prev
+                        let mut split = kv_next;
+                        for j in (kv_prev + 1..kv_next).rev() {
+                            match &raw_ops[j] {
+                                CompiledOp::ResidualAdd { inout, .. } if *inout == x_buf => {
+                                    split = j + 1;
+                                    break;
+                                }
+                                CompiledOp::LayerNorm { out, .. } if *out == x_buf => {
+                                    split = j + 1;
+                                    break;
+                                }
+                                CompiledOp::ElemScale { inout, .. } if *inout == x_buf => {
+                                    split = j + 1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        layer_starts.push(split);
+                    }
+                    // End of last layer: right after the last ResidualAdd/LayerNorm(out=x)/ElemScale(inout=x) after last kv_write
+                    let last_kv = *kv_indices.last().unwrap();
+                    let mut last_end = raw_ops.len();
+                    for j in (last_kv + 1..raw_ops.len()).rev() {
+                        match &raw_ops[j] {
+                            CompiledOp::ResidualAdd { inout, .. } if *inout == x_buf => {
+                                last_end = j + 1;
+                                break;
+                            }
+                            CompiledOp::LayerNorm { out, .. } if *out == x_buf => {
+                                last_end = j + 1;
+                                break;
+                            }
+                            CompiledOp::ElemScale { inout, .. } if *inout == x_buf => {
+                                last_end = j + 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    for li in 0..kv_indices.len() {
+                        let ls = layer_starts[li];
+                        let le = if li + 1 < layer_starts.len() {
+                            layer_starts[li + 1]
+                        } else {
+                            last_end
+                        };
+                        let kv_pos = kv_indices[li];
+                        let pre = raw_ops[ls..=kv_pos].to_vec();
+                        let post = raw_ops[kv_pos + 1..le].to_vec();
+                        layers.push((pre, post));
+                    }
+                    if last_end < raw_ops.len() {
+                        final_ops = raw_ops[last_end..].to_vec();
                     }
                 }
-            }
-            if idx + 1 < raw_layer_ops.len() {
-                if let (
-                    CompiledOp::ResidualAdd { inout, addend, n: n1, alpha, beta },
-                    CompiledOp::FusedRMSNorm { out, input, weight: Some(w), n: n2, eps, weight_offset, num_heads: 1 },
-                ) = (&raw_layer_ops[idx], &raw_layer_ops[idx + 1]) {
-                    if inout == input && n1 == n2 && (*alpha - 1.0).abs() < 1e-6 && (*beta - 1.0).abs() < 1e-6 {
-                        layer_ops.push(CompiledOp::FusedResidualRMSNorm {
-                            inout_x: *inout,
-                            addend: *addend,
-                            out_norm: *out,
-                            weight: *w,
-                            n: *n1,
-                            eps: *eps,
-                            weight_offset: *weight_offset,
-                        });
-                        fused_res_norm += 1;
-                        idx += 2;
-                        continue;
+
+                // For causal embedders (e.g. Qwen3-Embedding), also compile fast batched plan!
+                let (fused_ops, f_rn, f_mlp) = fuse_layer_ops(&raw_ops);
+                let mode = backend.compile_execution_plan(&fused_ops, &[], argmax_out_gpu)?;
+                let plan = EmbeddingPlan {
+                    embed_ops,
+                    layers,
+                    final_ops,
+                    x_buf,
+                    q_buf,
+                    q_dim,
+                    out_buf,
+                    out_dim,
+                    pooling: cartridge.effective_pooling(),
+                    bidirectional: cartridge.bidirectional,
+                    normalize: cartridge.normalize_embeddings,
+                };
+                (format!("{mode}-embed"), None, Some(plan), f_rn, f_mlp)
+            } else {
+                let mut head_start = all_compiled.len();
+                if let Some(lm_pos) = all_compiled.iter().rposition(|(_, is_log)| *is_log) {
+                    head_start = lm_pos;
+                    if lm_pos > 0
+                        && matches!(
+                            all_compiled[lm_pos - 1].0,
+                            CompiledOp::FusedRMSNorm { .. } | CompiledOp::LayerNorm { .. }
+                        )
+                    {
+                        head_start = lm_pos - 1;
                     }
                 }
-            }
-            layer_ops.push(raw_layer_ops[idx].clone());
-            idx += 1;
-        }
+                let raw_layer_ops: Vec<CompiledOp> = all_compiled[..head_start]
+                    .iter()
+                    .map(|(op, _)| op.clone())
+                    .collect();
+                let (layer_ops, f_rn, f_mlp) = fuse_layer_ops(&raw_layer_ops);
 
-        let logits_buf = bufs["logits"];
-        let mut head_ops: Vec<CompiledOp> = all_compiled[head_start..]
-            .iter()
-            .map(|(op, _)| op.clone())
-            .collect();
-        head_ops.push(CompiledOp::Argmax {
-            out_idx: argmax_out_gpu,
-            logits: logits_buf,
-            n: d.vocab_size as u32,
-        });
+                let logits_buf = bufs["logits"];
+                let mut head_ops: Vec<CompiledOp> = all_compiled[head_start..]
+                    .iter()
+                    .map(|(op, _)| op.clone())
+                    .collect();
+                head_ops.push(CompiledOp::Argmax {
+                    out_idx: argmax_out_gpu,
+                    logits: logits_buf,
+                    n: d.vocab_size as u32,
+                });
 
-        let exec_mode = backend.compile_execution_plan(&layer_ops, &head_ops, argmax_out_gpu)?;
+                let mode = backend.compile_execution_plan(&layer_ops, &head_ops, argmax_out_gpu)?;
+                (mode, Some(logits_buf), None, f_rn, f_mlp)
+            };
 
         eprintln!(
-            "[airlith] Ready in {:.2}s (model={}, vendor={}, backend={}, quant={}, kv=bf16, max_batch={}, exec={}, fused={} res+norm + {} gate+up+act)",
+            "[airlith] Ready in {:.2}s (model={}, task={}, vendor={}, backend={}, quant={}, kv=bf16, max_batch={}, exec={}, fused={} res+norm + {} gate+up+act)",
             t0.elapsed().as_secs_f64(),
             cartridge.model_type,
+            cartridge.task,
             binfo.vendor,
             binfo.backend_kind,
             quant_mode.as_str(),
@@ -947,6 +1356,8 @@ impl AirlithEngine {
         );
 
         Ok(Self {
+            served_name: opts.served_name.clone(),
+            model_path: model_path.to_path_buf(),
             backend,
             cartridge,
             tokenizer,
@@ -955,16 +1366,48 @@ impl AirlithEngine {
             quant_mode,
             max_batch_size,
             prefix_cache_enabled: opts.prefix_cache_enabled,
+            max_pinned_kv_ratio: opts.max_pinned_kv_ratio.clamp(0.0, 0.8),
             host_embeds,
             host_embed_mmap,
             weight_cache_hit,
+            airpack_loaded,
             crypto_integrity_verified,
             logits_buf,
+            embed_plan,
             block_table_buf: block_table_gpu,
             total_kv_blocks,
             max_blocks_per_seq,
             max_seq_len,
         })
+    }
+
+    pub fn static_info(&self) -> EngineStaticInfo {
+        EngineStaticInfo {
+            served_name: self.served_name.clone(),
+            model_path: self.model_path.display().to_string(),
+            backend_info: self.backend.info().clone(),
+            model_type: self.cartridge.model_type.clone(),
+            task: self.cartridge.task.clone(),
+            pooling: self.cartridge.pooling.clone(),
+            bidirectional: self.cartridge.bidirectional,
+            chat_template: self.cartridge.tokens.chat_template.clone(),
+            unique_head_dims: self.cartridge.dims.unique_head_dims.clone(),
+            kv_layers: self.cartridge.dims.kv_layers.len(),
+            kv_dtype: "bf16".to_string(),
+            kv_total_blocks: self.total_kv_blocks,
+            host_offloaded_embeds: self.host_embeds.len(),
+            host_embed_mmap: self.host_embed_mmap,
+            weight_cache_hit: self.weight_cache_hit,
+            airpack_loaded: self.airpack_loaded,
+            crypto_integrity_verified: self.crypto_integrity_verified,
+            exec_mode: self.exec_mode.clone(),
+            quant_mode: self.quant_mode,
+            max_batch_size: self.max_batch_size,
+            max_seq_len: self.max_seq_len,
+            prefix_cache_enabled: self.prefix_cache_enabled,
+            autotune: self.autotune.clone(),
+            cartridge_ops: self.cartridge.ops.len(),
+        }
     }
 
     fn run_autotuner(
@@ -1139,10 +1582,324 @@ impl AirlithEngine {
         }
         Ok(())
     }
+
+    /// Computes embeddings for a single tokenized input (supports BOTH causal decoder embedders
+    /// like `Qwen3-Embedding` AND bidirectional encoders like `bge`, `nomic-embed`, `EmbeddingGemma`).
+    pub fn compute_embedding_for_tokens(
+        &mut self,
+        tokens: &[u32],
+        dimensions: Option<usize>,
+    ) -> Result<Vec<f32>, String> {
+        let Some(ref plan) = self.embed_plan else {
+            return Err("Loaded model is a causal language model (not an embedding cartridge); load an embedding model for /v1/embeddings".into());
+        };
+        if tokens.is_empty() {
+            return Err("Empty token sequence for embedding".into());
+        }
+        let seq_len = tokens.len().min(self.max_seq_len);
+        let toks = &tokens[..seq_len];
+        let hidden = self.cartridge.dims.hidden_size;
+        let max_b = self.max_batch_size;
+
+        // Identity block table for slot 0: [0, 1, 2, ..., needed_blocks - 1]
+        let needed_blocks = (seq_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+        let mut bt = vec![0u32; self.max_blocks_per_seq];
+        for i in 0..needed_blocks.min(self.max_blocks_per_seq) {
+            bt[i] = i as u32;
+        }
+        let bt_bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr() as *const u8, bt.len() * 4) };
+        self.backend.copy_htod(self.block_table_buf, bt_bytes)?;
+
+        let out_dim = plan.out_dim;
+        let out_buf = plan.out_buf;
+        let pooling = plan.pooling;
+        let normalize = plan.normalize;
+        let bidirectional = plan.bidirectional;
+        let x_buf = plan.x_buf;
+        let q_buf = plan.q_buf;
+        let q_dim = plan.q_dim;
+
+        let mut all_out_rows: Vec<f32> = Vec::new();
+        let mut last_row = vec![0.0f32; out_dim];
+
+        if !bidirectional {
+            // Fast causal path (Qwen3-Embedding): uses compiled run_batch in chunks of max_batch_size!
+            let mut offset = 0usize;
+            while offset < seq_len {
+                let take = (seq_len - offset).min(max_b);
+                let metas: Vec<BatchTokenMeta> = (0..take)
+                    .map(|j| BatchTokenMeta {
+                        token_id: toks[offset + j],
+                        pos: (offset + j) as u32,
+                        seq_len: (offset + j + 1) as u32,
+                        slot_id: 0,
+                    })
+                    .collect();
+                self.upload_host_embeds(&metas)?;
+                let _ = self.backend.run_batch(&metas, 0, 0)?;
+
+                let mut raw = vec![0u8; take * out_dim * 4];
+                self.backend.copy_dtoh(&mut raw, out_buf)?;
+                let vals: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                if pooling == "mean" {
+                    all_out_rows.extend_from_slice(&vals);
+                } else if pooling == "cls" && offset == 0 {
+                    last_row.copy_from_slice(&vals[..out_dim]);
+                } else if offset + take == seq_len {
+                    last_row.copy_from_slice(&vals[(take - 1) * out_dim..take * out_dim]);
+                }
+                offset += take;
+            }
+        } else {
+            // Bidirectional encoder path (bge / nomic-embed / EmbeddingGemma):
+            // Populates ALL K/V positions 0..seq_len for each layer before PagedAttn(seq_len = L)!
+            let embed_ops = plan.embed_ops.clone();
+            let layers = plan.layers.clone();
+            let final_ops = plan.final_ops.clone();
+
+            if seq_len <= max_b {
+                // Single-pass zero-staging fast path!
+                let metas: Vec<BatchTokenMeta> = (0..seq_len)
+                    .map(|p| BatchTokenMeta {
+                        token_id: toks[p],
+                        pos: p as u32,
+                        seq_len: seq_len as u32,
+                        slot_id: 0,
+                    })
+                    .collect();
+                self.upload_host_embeds(&metas)?;
+                self.backend.run_ops_slice(&embed_ops, &metas)?;
+                for (pre, post) in &layers {
+                    self.backend.run_ops_slice(pre, &metas)?;
+                    self.backend.run_ops_slice(post, &metas)?;
+                }
+                if !final_ops.is_empty() {
+                    self.backend.run_ops_slice(&final_ops, &metas)?;
+                }
+                let mut raw = vec![0u8; seq_len * out_dim * 4];
+                self.backend.copy_dtoh(&mut raw, out_buf)?;
+                all_out_rows = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+            } else {
+                // Arbitrary-length chunked bidirectional encoder execution (seq_len > max_batch_size)
+                let mut x_seq = vec![0u8; seq_len * hidden * 4];
+                let mut q_seq = vec![0u8; seq_len * q_dim * 4];
+
+                // Embed all chunks -> x_seq
+                let mut off = 0usize;
+                while off < seq_len {
+                    let take = (seq_len - off).min(max_b);
+                    let metas: Vec<BatchTokenMeta> = (0..take)
+                        .map(|j| BatchTokenMeta {
+                            token_id: toks[off + j],
+                            pos: (off + j) as u32,
+                            seq_len: seq_len as u32,
+                            slot_id: 0,
+                        })
+                        .collect();
+                    self.upload_host_embeds(&metas)?;
+                    self.backend.run_ops_slice(&embed_ops, &metas)?;
+                    self.backend.copy_dtoh(&mut x_seq[off * hidden * 4..(off + take) * hidden * 4], x_buf)?;
+                    off += take;
+                }
+
+                // Layer-by-layer 2-phase bidirectional pass
+                for (pre, post) in &layers {
+                    // Phase 1: run pre_attn (computes Q and populates KV pool for all 0..seq_len)
+                    let mut off = 0usize;
+                    while off < seq_len {
+                        let take = (seq_len - off).min(max_b);
+                        let metas: Vec<BatchTokenMeta> = (0..take)
+                            .map(|j| BatchTokenMeta {
+                                token_id: toks[off + j],
+                                pos: (off + j) as u32,
+                                seq_len: seq_len as u32,
+                                slot_id: 0,
+                            })
+                            .collect();
+                        self.backend.copy_htod(x_buf, &x_seq[off * hidden * 4..(off + take) * hidden * 4])?;
+                        self.backend.run_ops_slice(pre, &metas)?;
+                        if let Some(qb) = q_buf {
+                            self.backend.copy_dtoh(&mut q_seq[off * q_dim * 4..(off + take) * q_dim * 4], qb)?;
+                        }
+                        off += take;
+                    }
+                    // Phase 2: run post_attn (PagedAttn attends to full 0..seq_len KV pool + FFN)
+                    let mut off = 0usize;
+                    while off < seq_len {
+                        let take = (seq_len - off).min(max_b);
+                        let metas: Vec<BatchTokenMeta> = (0..take)
+                            .map(|j| BatchTokenMeta {
+                                token_id: toks[off + j],
+                                pos: (off + j) as u32,
+                                seq_len: seq_len as u32,
+                                slot_id: 0,
+                            })
+                            .collect();
+                        self.backend.copy_htod(x_buf, &x_seq[off * hidden * 4..(off + take) * hidden * 4])?;
+                        if let Some(qb) = q_buf {
+                            self.backend.copy_htod(qb, &q_seq[off * q_dim * 4..(off + take) * q_dim * 4])?;
+                        }
+                        self.backend.run_ops_slice(post, &metas)?;
+                        self.backend.copy_dtoh(&mut x_seq[off * hidden * 4..(off + take) * hidden * 4], x_buf)?;
+                        off += take;
+                    }
+                }
+
+                // Final ops (e.g., final norm / projection head)
+                if final_ops.is_empty() && out_buf == x_buf {
+                    all_out_rows = x_seq
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                } else {
+                    let mut off = 0usize;
+                    while off < seq_len {
+                        let take = (seq_len - off).min(max_b);
+                        let metas: Vec<BatchTokenMeta> = (0..take)
+                            .map(|j| BatchTokenMeta {
+                                token_id: toks[off + j],
+                                pos: (off + j) as u32,
+                                seq_len: seq_len as u32,
+                                slot_id: 0,
+                            })
+                            .collect();
+                        self.backend.copy_htod(x_buf, &x_seq[off * hidden * 4..(off + take) * hidden * 4])?;
+                        if !final_ops.is_empty() {
+                            self.backend.run_ops_slice(&final_ops, &metas)?;
+                        }
+                        let mut raw = vec![0u8; take * out_dim * 4];
+                        self.backend.copy_dtoh(&mut raw, out_buf)?;
+                        all_out_rows.extend(
+                            raw.chunks_exact(4)
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                        );
+                        off += take;
+                    }
+                }
+            }
+        }
+
+        // Pool -> Matryoshka dimensions truncation -> L2 normalize
+        let mut vec_out = match pooling {
+            "cls" => {
+                if !all_out_rows.is_empty() {
+                    all_out_rows[..out_dim].to_vec()
+                } else {
+                    last_row
+                }
+            }
+            "mean" => {
+                let mut mean = vec![0.0f32; out_dim];
+                let rows = (all_out_rows.len() / out_dim).max(1);
+                for r in 0..rows {
+                    let slice = &all_out_rows[r * out_dim..(r + 1) * out_dim];
+                    for d_i in 0..out_dim {
+                        mean[d_i] += slice[d_i];
+                    }
+                }
+                let inv = 1.0f32 / (rows as f32);
+                for v in &mut mean {
+                    *v *= inv;
+                }
+                mean
+            }
+            _ => {
+                // "last_token"
+                if !all_out_rows.is_empty() {
+                    let rows = all_out_rows.len() / out_dim;
+                    all_out_rows[(rows - 1) * out_dim..rows * out_dim].to_vec()
+                } else {
+                    last_row
+                }
+            }
+        };
+
+        if let Some(dim) = dimensions {
+            if dim > 0 && dim < vec_out.len() {
+                vec_out.truncate(dim);
+            }
+        }
+        if normalize {
+            let norm = vec_out.iter().map(|&v| v * v).sum::<f32>().sqrt();
+            if norm > 1e-12 {
+                let inv = 1.0f32 / norm;
+                for v in &mut vec_out {
+                    *v *= inv;
+                }
+            }
+        }
+        Ok(vec_out)
+    }
+}
+
+fn fuse_layer_ops(raw_layer_ops: &[CompiledOp]) -> (Vec<CompiledOp>, usize, usize) {
+    let mut layer_ops: Vec<CompiledOp> = Vec::with_capacity(raw_layer_ops.len());
+    let mut fused_res_norm = 0usize;
+    let mut fused_mlp = 0usize;
+    let mut idx = 0usize;
+    while idx < raw_layer_ops.len() {
+        if idx + 2 < raw_layer_ops.len() {
+            if let (
+                CompiledOp::TileGEMM { out: g_out, input: x1, weight: wg, bias: None, out_dim: od1, in_dim: id1 },
+                CompiledOp::TileGEMM { out: u_out, input: x2, weight: wu, bias: None, out_dim: od2, in_dim: id2 },
+                CompiledOp::GatedAct { out: s_out, gate: sg, up: su, size, act },
+            ) = (&raw_layer_ops[idx], &raw_layer_ops[idx + 1], &raw_layer_ops[idx + 2]) {
+                let quant_compat = match (wg, wu) {
+                    (WeightRef::Q4 { .. }, WeightRef::Q4 { .. }) => *id1 % 32 == 0,
+                    (WeightRef::Bf16(_), WeightRef::Bf16(_)) => *id1 % 8 == 0,
+                    _ => false,
+                };
+                if quant_compat && x1 == x2 && od1 == od2 && id1 == id2 && sg == g_out && su == u_out && size == od1 {
+                    layer_ops.push(CompiledOp::FusedGateUpAct {
+                        out: *s_out,
+                        input: *x1,
+                        w_gate: *wg,
+                        w_up: *wu,
+                        out_dim: *od1,
+                        in_dim: *id1,
+                        act: *act,
+                    });
+                    fused_mlp += 1;
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+        if idx + 1 < raw_layer_ops.len() {
+            if let (
+                CompiledOp::ResidualAdd { inout, addend, n: n1, alpha, beta },
+                CompiledOp::FusedRMSNorm { out, input, weight: Some(w), n: n2, eps, weight_offset, num_heads: 1 },
+            ) = (&raw_layer_ops[idx], &raw_layer_ops[idx + 1]) {
+                if inout == input && n1 == n2 && (*alpha - 1.0).abs() < 1e-6 && (*beta - 1.0).abs() < 1e-6 {
+                    layer_ops.push(CompiledOp::FusedResidualRMSNorm {
+                        inout_x: *inout,
+                        addend: *addend,
+                        out_norm: *out,
+                        weight: *w,
+                        n: *n1,
+                        eps: *eps,
+                        weight_offset: *weight_offset,
+                    });
+                    fused_res_norm += 1;
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+        layer_ops.push(raw_layer_ops[idx].clone());
+        idx += 1;
+    }
+    (layer_ops, fused_res_norm, fused_mlp)
 }
 
 // =========================================================================
-// Continuous Batching Scheduler with Dynamic Radix PagedAttention + Sampling
+// Continuous Batching Scheduler + Hot-Swap + Embeddings + Prefix Pinning
 // =========================================================================
 
 enum SeqPhase {
@@ -1159,17 +1916,21 @@ struct ActiveSeq {
     tokens: Vec<u32>,
     generated_tokens: Vec<u32>,
     prompt_tokens: usize,
+    prefix_tokens_reused: usize,
+    pin_key: Option<String>,
+    pin_max_blocks: usize,
     generated: usize,
     max_tokens: usize,
     sampling: SamplingParams,
-    json_fsm: Option<JsonSchemaFsm>,
+    constraint: Option<TokenConstraint>,
     emit_reasoning: bool,
     in_channel: bool,
     channel_open_id: Option<u32>,
     channel_close_id: Option<u32>,
     recent_text: String,
     submitted_at: Instant,
-    first_token_sent: bool,
+    admitted_at: Instant,
+    first_token_at: Option<Instant>,
     last_token_at: Instant,
     phase: SeqPhase,
     resp_tx: mpsc::Sender<StreamEvent>,
@@ -1192,42 +1953,53 @@ impl ActiveSeq {
     }
 
     fn needs_host_sample(&self) -> bool {
-        self.json_fsm.is_some() || self.sampling.needs_host_sampling()
+        self.constraint.is_some() || self.sampling.needs_host_sampling()
+    }
+
+    fn timing_ms(&self) -> (f64, f64, f64) {
+        let queue_wait_ms = self
+            .admitted_at
+            .duration_since(self.submitted_at)
+            .as_secs_f64()
+            * 1000.0;
+        let now = Instant::now();
+        let (prefill_ms, decode_ms) = if let Some(ft) = self.first_token_at {
+            (
+                ft.duration_since(self.admitted_at).as_secs_f64() * 1000.0,
+                now.duration_since(ft).as_secs_f64() * 1000.0,
+            )
+        } else {
+            (
+                now.duration_since(self.admitted_at).as_secs_f64() * 1000.0,
+                0.0,
+            )
+        };
+        (queue_wait_ms, prefill_ms, decode_ms)
     }
 }
 
 pub fn spawn_scheduler(
-    mut engine: AirlithEngine,
+    engine: AirlithEngine,
+    cache_dir: PathBuf,
+    base_opts: LoadOptions,
     draining: Arc<AtomicBool>,
     max_queue: usize,
 ) -> EngineHandle {
-    let info = Arc::new(EngineStaticInfo {
-        backend_info: engine.backend.info().clone(),
-        model_type: engine.cartridge.model_type.clone(),
-        chat_template: engine.cartridge.tokens.chat_template.clone(),
-        unique_head_dims: engine.cartridge.dims.unique_head_dims.clone(),
-        kv_layers: engine.cartridge.dims.kv_layers.len(),
-        kv_dtype: "bf16".to_string(),
-        kv_total_blocks: engine.total_kv_blocks,
-        host_offloaded_embeds: engine.host_embeds.len(),
-        host_embed_mmap: engine.host_embed_mmap,
-        weight_cache_hit: engine.weight_cache_hit,
-        crypto_integrity_verified: engine.crypto_integrity_verified,
-        exec_mode: engine.exec_mode.clone(),
-        quant_mode: engine.quant_mode,
-        max_batch_size: engine.max_batch_size,
-        max_seq_len: engine.max_seq_len,
-        prefix_cache_enabled: engine.prefix_cache_enabled,
-        autotune: engine.autotune.clone(),
-        cartridge_ops: engine.cartridge.ops.len(),
-    });
+    let info_shared = Arc::new(RwLock::new(Arc::new(engine.static_info())));
     let metrics = Arc::new(PrometheusMetrics::default());
     metrics
         .kv_blocks_total
         .store(engine.total_kv_blocks, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel::<InferRequest>();
+    let (vram_used, vram_total) = engine.backend.memory_info();
+    metrics.vram_used_bytes.store(vram_used, Ordering::Relaxed);
+    metrics.vram_total_bytes.store(vram_total, Ordering::Relaxed);
+
+    let swapping = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<SchedulerCmd>();
 
     let metrics_bg = Arc::clone(&metrics);
+    let info_bg = Arc::clone(&info_shared);
+    let swapping_bg = Arc::clone(&swapping);
     thread::Builder::new()
         .name("airlith-scheduler".to_string())
         .spawn(move || {
@@ -1235,22 +2007,20 @@ pub fn spawn_scheduler(
                 eprintln!("[airlith-sched] FATAL bind_thread failed: {e}");
                 return;
             }
-            run_scheduler_loop(&mut engine, rx, metrics_bg);
+            run_scheduler_loop(engine, cache_dir, base_opts, rx, info_bg, metrics_bg, swapping_bg);
         })
         .expect("Failed to spawn airlith-scheduler thread");
 
     EngineHandle {
-        info,
+        info: info_shared,
         metrics,
         draining,
+        swapping,
         max_queue,
         tx,
     }
 }
 
-/// Left-truncate oversized prompts while keeping BOS (when present) + the most recent
-/// user message / assistant turn marker, and reserving generation headroom so answers
-/// never collapse to 1 empty token on long conversations.
 pub(crate) fn truncate_prompt_preserving_tail(
     ids: &mut Vec<u32>,
     max_seq_len: usize,
@@ -1291,28 +2061,24 @@ fn try_admit_request(
     bt_dirty: &mut bool,
     metrics: &PrometheusMetrics,
 ) -> Result<ActiveSeq, (Option<InferRequest>, String)> {
+    if engine.cartridge.is_embedding() {
+        let _ = req.resp_tx.send(StreamEvent::Error(
+            "Loaded model is an embedding model; use POST /v1/embeddings".into(),
+        ));
+        return Err((None, "Chat/completion requested on embedding model".into()));
+    }
     let toks = &engine.cartridge.tokens;
 
-    let (mut init_ids, json_fsm) = if let Some(raw) = &req.raw_prompt {
+    let mut init_ids = if let Some(raw) = &req.raw_prompt {
         let mut ids = Vec::new();
         if toks.add_bos {
             ids.push(toks.bos_id);
         }
         ids.extend(engine.tokenizer.encode(raw));
-        let fsm = req.json_schema.as_ref().map(JsonSchemaFsm::new);
-        (ids, fsm)
-    } else if let Some(schema) = &req.json_schema {
+        ids
+    } else if let Some(guidance) = &req.json_schema_guidance {
         let mut augmented = req.messages.clone();
-        let schema_str = serde_json::to_string(schema).unwrap_or_default();
-        augmented.insert(
-            0,
-            (
-                "system".to_string(),
-                format!(
-                    "Respond ONLY with a valid JSON object matching this exact JSON Schema (no markdown, no extra text): {schema_str}"
-                ),
-            ),
-        );
+        append_system_guidance(&mut augmented, guidance);
         let mut ids = engine.tokenizer.format_messages(
             &augmented,
             &toks.chat_template,
@@ -1323,16 +2089,15 @@ fn try_admit_request(
         if toks.chat_template == "gemma4" {
             ids.extend(engine.tokenizer.encode("<|channel>thought\n<channel|>"));
         }
-        (ids, Some(JsonSchemaFsm::new(schema)))
+        ids
     } else {
-        let ids = engine.tokenizer.format_messages(
+        engine.tokenizer.format_messages(
             &req.messages,
             &toks.chat_template,
             toks.add_bos,
             toks.bos_id,
             req.enable_thinking,
-        );
-        (ids, None)
+        )
     };
 
     let orig_len = init_ids.len();
@@ -1344,7 +2109,7 @@ fn try_admit_request(
         toks.bos_id,
     ) {
         eprintln!(
-            "[airlith] Left-truncated oversized prompt from {} -> {} tokens (max_seq_len={}, preserving latest turn + reply headroom)",
+            "[airlith] Left-truncated oversized prompt from {} -> {} tokens (max_seq_len={})",
             orig_len,
             init_ids.len(),
             engine.max_seq_len
@@ -1356,13 +2121,18 @@ fn try_admit_request(
         return Err((None, "Empty prompt after tokenization".into()));
     }
 
-    // Match CoW shared prefix blocks in global Radix allocator!
     let (matched_blocks, reused_tokens, parent_hash) = kv_alloc.match_prefix(&init_ids);
     let rem_tokens = prompt_tokens - reused_tokens;
     let min_needed_blocks = ((rem_tokens + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE).max(1);
     if kv_alloc.available_blocks() < min_needed_blocks {
         kv_alloc.release_blocks(&matched_blocks);
         return Err((Some(req), "KV pool momentarily full; deferring".into()));
+    }
+
+    if let Some(ref pkey) = req.prompt_cache_key {
+        if !matched_blocks.is_empty() {
+            kv_alloc.pin_blocks(&matched_blocks, pkey);
+        }
     }
 
     if reused_tokens > 0 {
@@ -1396,6 +2166,7 @@ fn try_admit_request(
     };
 
     let sealed_blocks = matched_blocks.len();
+    let pin_max_blocks = prompt_tokens / KV_BLOCK_SIZE;
     let now = Instant::now();
     Ok(ActiveSeq {
         slot_id,
@@ -1406,17 +2177,21 @@ fn try_admit_request(
         tokens: init_ids[..reused_tokens].to_vec(),
         generated_tokens: Vec::with_capacity(req.max_tokens.min(256)),
         prompt_tokens,
+        prefix_tokens_reused: reused_tokens,
+        pin_key: req.prompt_cache_key,
+        pin_max_blocks,
         generated: 0,
         max_tokens: req.max_tokens,
         sampling: req.sampling,
-        json_fsm,
+        constraint: req.constraint,
         emit_reasoning: req.enable_thinking,
         in_channel: false,
         channel_open_id,
         channel_close_id,
         recent_text: String::new(),
         submitted_at: req.submitted_at,
-        first_token_sent: false,
+        admitted_at: now,
+        first_token_at: None,
         last_token_at: now,
         phase: SeqPhase::Prefill {
             pending: init_ids[reused_tokens..].to_vec(),
@@ -1469,9 +2244,29 @@ fn seal_completed_blocks(
             host_bt[seq.slot_id * max_blocks_per_seq + b_idx] = canon_pid;
             *bt_dirty = true;
         }
+        if let Some(ref pkey) = seq.pin_key {
+            if b_idx < seq.pin_max_blocks {
+                kv_alloc.pin_blocks(&[canon_pid], pkey);
+            }
+        }
         seq.last_block_hash = new_hash;
         seq.sealed_blocks += 1;
     }
+}
+
+fn send_done(seq: &mut ActiveSeq, finish_reason: &'static str, metrics: &PrometheusMetrics) {
+    let (queue_wait_ms, prefill_ms, decode_ms) = seq.timing_ms();
+    metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+    let _ = seq.resp_tx.send(StreamEvent::Done {
+        prompt_tokens: seq.prompt_tokens,
+        prefix_tokens_reused: seq.prefix_tokens_reused,
+        completion_tokens: seq.generated,
+        finish_reason,
+        queue_wait_ms,
+        prefill_ms,
+        decode_ms,
+    });
+    seq.finished = true;
 }
 
 fn handle_predicted_token(
@@ -1484,32 +2279,23 @@ fn handle_predicted_token(
     let is_eos = engine.cartridge.tokens.is_stop_token(next_tok);
     let now = Instant::now();
 
-    // Observe TTFT / TPOT
-    if !seq.first_token_sent {
+    if seq.first_token_at.is_none() {
         metrics.observe_ttft(seq.submitted_at.elapsed().as_secs_f64());
-        seq.first_token_sent = true;
+        seq.first_token_at = Some(now);
     } else {
         metrics.observe_tpot(now.duration_since(seq.last_token_at).as_secs_f64());
     }
     seq.last_token_at = now;
 
-    if is_eos && seq.json_fsm.is_none() {
-        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-        let _ = seq.resp_tx.send(StreamEvent::Done {
-            prompt_tokens: seq.prompt_tokens,
-            completion_tokens: seq.generated,
-            finish_reason: "stop",
-        });
-        seq.finished = true;
-        return;
-    }
-
-    seq.generated_tokens.push(next_tok);
-
-    if let Some(fsm) = &mut seq.json_fsm {
+    if let Some(con) = &mut seq.constraint {
+        if is_eos && con.is_complete() {
+            send_done(seq, "stop", metrics);
+            return;
+        }
+        seq.generated_tokens.push(next_tok);
         let piece = engine.tokenizer.decode_token(next_tok);
         if !piece.is_empty() {
-            fsm.advance(&piece);
+            con.advance(&piece);
             if seq.resp_tx.send(StreamEvent::Token(piece)).is_err() {
                 seq.finished = true;
                 return;
@@ -1519,24 +2305,12 @@ fn handle_predicted_token(
                 .generation_tokens_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if fsm.is_complete() {
-            metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-            let _ = seq.resp_tx.send(StreamEvent::Done {
-                prompt_tokens: seq.prompt_tokens,
-                completion_tokens: seq.generated,
-                finish_reason: "stop",
-            });
-            seq.finished = true;
+        if con.is_terminal_complete() {
+            send_done(seq, "stop", metrics);
             return;
         }
         if seq.generated >= seq.max_tokens || seq.pos + 1 >= max_ctx {
-            metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-            let _ = seq.resp_tx.send(StreamEvent::Done {
-                prompt_tokens: seq.prompt_tokens,
-                completion_tokens: seq.generated,
-                finish_reason: "length",
-            });
-            seq.finished = true;
+            send_done(seq, "length", metrics);
         } else {
             seq.phase = SeqPhase::Decode {
                 next_input_token: next_tok,
@@ -1545,7 +2319,13 @@ fn handle_predicted_token(
         return;
     }
 
-    // Standard FreeText / Thinking-Channel / Custom Stop Strings
+    if is_eos {
+        send_done(seq, "stop", metrics);
+        return;
+    }
+
+    seq.generated_tokens.push(next_tok);
+
     if seq.channel_open_id == Some(next_tok) {
         seq.in_channel = true;
     } else if seq.channel_close_id == Some(next_tok) {
@@ -1565,7 +2345,6 @@ fn handle_predicted_token(
                         .fetch_add(1, Ordering::Relaxed);
                 }
             } else {
-                // Check custom stop strings (supports both end-of-token and mid-token stop matches)
                 if !seq.sampling.stop_strings.is_empty() {
                     let prev_len = seq.recent_text.len();
                     seq.recent_text.push_str(&piece);
@@ -1587,13 +2366,7 @@ fn handle_predicted_token(
                                     .fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-                        let _ = seq.resp_tx.send(StreamEvent::Done {
-                            prompt_tokens: seq.prompt_tokens,
-                            completion_tokens: seq.generated,
-                            finish_reason: "stop",
-                        });
-                        seq.finished = true;
+                        send_done(seq, "stop", metrics);
                         return;
                     }
                     if seq.recent_text.len() > 256 {
@@ -1617,13 +2390,7 @@ fn handle_predicted_token(
     }
 
     if seq.generated >= seq.max_tokens || seq.pos + 1 >= max_ctx {
-        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-        let _ = seq.resp_tx.send(StreamEvent::Done {
-            prompt_tokens: seq.prompt_tokens,
-            completion_tokens: seq.generated,
-            finish_reason: "length",
-        });
-        seq.finished = true;
+        send_done(seq, "length", metrics);
     } else {
         seq.phase = SeqPhase::Decode {
             next_input_token: next_tok,
@@ -1631,55 +2398,236 @@ fn handle_predicted_token(
     }
 }
 
-fn run_scheduler_loop(
+fn process_embed_request(
     engine: &mut AirlithEngine,
-    rx: mpsc::Receiver<InferRequest>,
-    metrics: Arc<PrometheusMetrics>,
+    req: EmbedRequest,
+    metrics: &PrometheusMetrics,
 ) {
-    let max_b = engine.max_batch_size;
-    let max_blks = engine.max_blocks_per_seq;
-    let vocab_size = engine.cartridge.dims.vocab_size;
+    let admitted = Instant::now();
+    let queue_wait_ms = admitted.duration_since(req.submitted_at).as_secs_f64() * 1000.0;
+    let eos_id = engine.cartridge.tokens.eos_ids.first().copied();
+    let add_bos = engine.cartridge.tokens.add_bos;
+    let bos_id = engine.cartridge.tokens.bos_id;
+    let bidir = engine.cartridge.bidirectional;
 
-    let mut kv_alloc = RadixBlockAllocator::new(engine.total_kv_blocks, engine.prefix_cache_enabled);
+    let mut embeddings = Vec::with_capacity(req.inputs.len());
+    let mut total_tokens = 0usize;
+    for text in &req.inputs {
+        let ids = engine
+            .tokenizer
+            .encode_for_embedding(text, add_bos, bos_id, eos_id, bidir);
+        total_tokens += ids.len();
+        match engine.compute_embedding_for_tokens(&ids, req.dimensions) {
+            Ok(vec_f32) => embeddings.push(vec_f32),
+            Err(e) => {
+                metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                let _ = req.resp_tx.send(Err(e));
+                return;
+            }
+        }
+    }
+    let compute_ms = admitted.elapsed().as_secs_f64() * 1000.0;
+    metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .prompt_tokens_total
+        .fetch_add(total_tokens as u64, Ordering::Relaxed);
+    let _ = req.resp_tx.send(Ok(EmbedResponseData {
+        embeddings,
+        prompt_tokens: total_tokens,
+        queue_wait_ms,
+        compute_ms,
+    }));
+}
+
+fn run_scheduler_loop(
+    engine: AirlithEngine,
+    cache_dir: PathBuf,
+    base_opts: LoadOptions,
+    rx: mpsc::Receiver<SchedulerCmd>,
+    info_shared: Arc<RwLock<Arc<EngineStaticInfo>>>,
+    metrics: Arc<PrometheusMetrics>,
+    swapping: Arc<AtomicBool>,
+) {
+    let mut engine_opt = Some(engine);
+    let make_alloc = |eng: &AirlithEngine| {
+        let pin_cap = ((eng.total_kv_blocks as f32) * eng.max_pinned_kv_ratio).round() as usize;
+        RadixBlockAllocator::with_pin_budget(eng.total_kv_blocks, eng.prefix_cache_enabled, pin_cap)
+    };
+
+    let mut kv_alloc = make_alloc(engine_opt.as_ref().unwrap());
+    let mut max_b = engine_opt.as_ref().unwrap().max_batch_size;
+    let mut max_blks = engine_opt.as_ref().unwrap().max_blocks_per_seq;
+    let mut vocab_size = engine_opt.as_ref().unwrap().cartridge.dims.vocab_size;
     let mut host_bt = vec![0u32; max_b * max_blks];
     let mut bt_dirty = false;
     let mut free_slots: Vec<usize> = (0..max_b).rev().collect();
     let mut waiting: VecDeque<InferRequest> = VecDeque::new();
+    let mut pending_embeds: VecDeque<EmbedRequest> = VecDeque::new();
+    let mut pending_swap: Option<HotSwapRequest> = None;
     let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_b);
     let mut consec_prefill_chunks = 0usize;
     let mut logits_raw_buf: Vec<u8> = Vec::new();
 
     loop {
-        if active.is_empty() && waiting.is_empty() {
+        if active.is_empty() && waiting.is_empty() && pending_embeds.is_empty() && pending_swap.is_none() {
             metrics.active_requests.store(0, Ordering::Relaxed);
             metrics.queued_requests.store(0, Ordering::Relaxed);
             let kvs = kv_alloc.stats();
             metrics.kv_blocks_active.store(kvs.active_blocks, Ordering::Relaxed);
             metrics.kv_blocks_cached.store(kvs.cached_blocks, Ordering::Relaxed);
+            metrics.kv_blocks_pinned.store(kvs.pinned_blocks, Ordering::Relaxed);
             metrics.kv_shared_refs.store(kvs.shared_refs, Ordering::Relaxed);
             match rx.recv() {
-                Ok(req) => waiting.push_back(req),
+                Ok(cmd) => match cmd {
+                    SchedulerCmd::Infer(r) => waiting.push_back(r),
+                    SchedulerCmd::Embed(r) => pending_embeds.push_back(r),
+                    SchedulerCmd::HotSwap(hs) => {
+                        swapping.store(true, Ordering::Relaxed);
+                        pending_swap = Some(hs);
+                    }
+                    SchedulerCmd::UnpinPrefix { key, resp_tx } => {
+                        let n = kv_alloc.unpin_key(&key);
+                        let _ = resp_tx.send(n);
+                    }
+                },
                 Err(_) => break,
             }
         }
-        while let Ok(req) = rx.try_recv() {
-            waiting.push_back(req);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                SchedulerCmd::Infer(r) => waiting.push_back(r),
+                SchedulerCmd::Embed(r) => pending_embeds.push_back(r),
+                SchedulerCmd::HotSwap(hs) => {
+                    swapping.store(true, Ordering::Relaxed);
+                    if let Some(old) = pending_swap.replace(hs) {
+                        let _ = old.resp_tx.send(Err("Superseded by newer hot-swap request".into()));
+                    }
+                }
+                SchedulerCmd::UnpinPrefix { key, resp_tx } => {
+                    let n = kv_alloc.unpin_key(&key);
+                    let _ = resp_tx.send(n);
+                }
+            }
         }
 
-        // Admit waiting requests while both slots and physical KV blocks are available!
-        while !waiting.is_empty() && !free_slots.is_empty() {
-            let slot_id = free_slots.pop().unwrap();
-            let req = waiting.pop_front().unwrap();
-            match try_admit_request(engine, req, slot_id, &mut kv_alloc, &mut host_bt, &mut bt_dirty, &metrics) {
-                Ok(seq) => active.push(seq),
-                Err((Some(deferred_req), _reason)) => {
-                    free_slots.push(slot_id);
-                    waiting.push_front(deferred_req);
-                    break; // Wait for active sequences to free KV blocks!
+        // Execute hot-swap ONLY after all active requests finish draining!
+        if active.is_empty() {
+            if let Some(hs) = pending_swap.take() {
+                // Reject any queued inference requests cleanly before dropping old model
+                while let Some(w) = waiting.pop_front() {
+                    let _ = w.resp_tx.send(StreamEvent::Error(
+                        "Server hot-swapping model; please retry".into(),
+                    ));
                 }
-                Err((None, e)) => {
-                    free_slots.push(slot_id);
-                    eprintln!("[airlith-sched] Request rejected: {e}");
+                while let Some(em) = pending_embeds.pop_front() {
+                    let _ = em.resp_tx.send(Err("Server hot-swapping model; please retry".into()));
+                }
+
+                let prev_path = engine_opt.as_ref().map(|e| e.model_path.clone());
+                let prev_opts = base_opts.clone();
+                // Drop old engine FIRST to reclaim 100% of GPU VRAM before allocating the new model!
+                let old_served = engine_opt.as_ref().map(|e| e.served_name.clone()).unwrap_or_default();
+                drop(engine_opt.take());
+                eprintln!(
+                    "[airlith-hotswap] Released previous model `{old_served}`; loading `{}` as `{}`...",
+                    hs.model_path.display(),
+                    hs.served_name
+                );
+
+                let mut new_opts = base_opts.clone();
+                new_opts.served_name = hs.served_name.clone();
+                if let Some(q) = hs.quant_mode {
+                    new_opts.quant_mode = q;
+                }
+                if let Some(msl) = hs.max_seq_len {
+                    new_opts.max_seq_len = msl;
+                }
+                if let Some(mbs) = hs.max_batch_size {
+                    new_opts.max_batch_size = mbs;
+                }
+
+                match AirlithEngine::load(&hs.model_path, &cache_dir, &new_opts)
+                    .and_then(|eng| {
+                        eng.backend.bind_thread()?;
+                        Ok(eng)
+                    }) {
+                    Ok(new_eng) => {
+                        let new_info = new_eng.static_info();
+                        kv_alloc = make_alloc(&new_eng);
+                        max_b = new_eng.max_batch_size;
+                        max_blks = new_eng.max_blocks_per_seq;
+                        vocab_size = new_eng.cartridge.dims.vocab_size;
+                        host_bt = vec![0u32; max_b * max_blks];
+                        bt_dirty = false;
+                        free_slots = (0..max_b).rev().collect();
+                        metrics
+                            .kv_blocks_total
+                            .store(new_eng.total_kv_blocks, Ordering::Relaxed);
+                        let (vu, vt) = new_eng.backend.memory_info();
+                        metrics.vram_used_bytes.store(vu, Ordering::Relaxed);
+                        metrics.vram_total_bytes.store(vt, Ordering::Relaxed);
+                        *info_shared.write().unwrap() = Arc::new(new_info.clone());
+                        engine_opt = Some(new_eng);
+                        swapping.store(false, Ordering::Relaxed);
+                        eprintln!("[airlith-hotswap] Hot-swap complete -> serving `{}`", new_info.served_name);
+                        let _ = hs.resp_tx.send(Ok(new_info));
+                    }
+                    Err(load_err) => {
+                        eprintln!("[airlith-hotswap] ERROR loading new model: {load_err}; attempting rollback...");
+                        if let Some(ref pp) = prev_path {
+                            let mut rb_opts = prev_opts;
+                            rb_opts.served_name = old_served;
+                            if let Ok(rb_eng) = AirlithEngine::load(pp, &cache_dir, &rb_opts) {
+                                let _ = rb_eng.backend.bind_thread();
+                                kv_alloc = make_alloc(&rb_eng);
+                                max_b = rb_eng.max_batch_size;
+                                max_blks = rb_eng.max_blocks_per_seq;
+                                vocab_size = rb_eng.cartridge.dims.vocab_size;
+                                host_bt = vec![0u32; max_b * max_blks];
+                                free_slots = (0..max_b).rev().collect();
+                                let (vu, vt) = rb_eng.backend.memory_info();
+                                metrics.vram_used_bytes.store(vu, Ordering::Relaxed);
+                                metrics.vram_total_bytes.store(vt, Ordering::Relaxed);
+                                *info_shared.write().unwrap() = Arc::new(rb_eng.static_info());
+                                engine_opt = Some(rb_eng);
+                            }
+                        }
+                        swapping.store(false, Ordering::Relaxed);
+                        let _ = hs.resp_tx.send(Err(load_err));
+                    }
+                }
+                continue;
+            }
+        }
+
+        let Some(ref mut engine) = engine_opt else {
+            continue;
+        };
+
+        // Process pending embedding requests when no causal batch is mid-flight
+        if active.is_empty() && !pending_embeds.is_empty() {
+            while let Some(em) = pending_embeds.pop_front() {
+                process_embed_request(engine, em, &metrics);
+            }
+            continue;
+        }
+
+        // Pause new admissions if a hot-swap is pending so active requests drain cleanly!
+        if pending_swap.is_none() {
+            while !waiting.is_empty() && !free_slots.is_empty() {
+                let slot_id = free_slots.pop().unwrap();
+                let req = waiting.pop_front().unwrap();
+                match try_admit_request(engine, req, slot_id, &mut kv_alloc, &mut host_bt, &mut bt_dirty, &metrics) {
+                    Ok(seq) => active.push(seq),
+                    Err((Some(deferred_req), _reason)) => {
+                        free_slots.push(slot_id);
+                        waiting.push_front(deferred_req);
+                        break;
+                    }
+                    Err((None, e)) => {
+                        free_slots.push(slot_id);
+                        eprintln!("[airlith-sched] Request rejected: {e}");
+                    }
                 }
             }
         }
@@ -1850,7 +2798,6 @@ fn run_scheduler_loop(
             continue;
         }
 
-        // Upload dynamic block_table to GPU only when modified!
         if bt_dirty {
             let bt_bytes = unsafe {
                 std::slice::from_raw_parts(host_bt.as_ptr() as *const u8, host_bt.len() * 4)
@@ -1873,31 +2820,39 @@ fn run_scheduler_loop(
 
         match step_res {
             Ok(preds) => {
-                // Seal any newly filled 16-token blocks AFTER GPU KVCacheWritePaged completed!
                 for &si in &touched_seqs {
                     seal_completed_blocks(&mut active[si], &mut kv_alloc, &mut host_bt, max_blks, &mut bt_dirty);
                 }
 
-                // Dual fast-path: ONLY copy FP32 logits to host if at least one head sequence needs sampling or JSON FSM!
                 let any_host_sample = head_count > 0
                     && head_seq_indices.iter().any(|&si| active[si].needs_host_sample());
                 let host_logits: Option<Vec<f32>> = if any_host_sample {
-                    let bytes_needed = (head_count as usize) * vocab_size * 4;
-                    logits_raw_buf.resize(bytes_needed, 0);
-                    match engine.backend.copy_dtoh(&mut logits_raw_buf, engine.logits_buf) {
-                        Ok(()) => Some(
-                            logits_raw_buf
-                                .chunks_exact(4)
-                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                .collect(),
-                        ),
-                        Err(e) => {
-                            eprintln!("[airlith-sched] logits D2H failed: {e}");
-                            None
+                    if let Some(lbuf) = engine.logits_buf {
+                        let bytes_needed = (head_count as usize) * vocab_size * 4;
+                        logits_raw_buf.resize(bytes_needed, 0);
+                        match engine.backend.copy_dtoh(&mut logits_raw_buf, lbuf) {
+                            Ok(()) => Some(
+                                logits_raw_buf
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                    .collect(),
+                            ),
+                            Err(e) => {
+                                eprintln!("[airlith-sched] logits D2H failed: {e}");
+                                None
+                            }
                         }
+                    } else {
+                        None
                     }
                 } else {
                     None
+                };
+
+                let stop_ids: Vec<u32> = if !engine.cartridge.tokens.stop_ids.is_empty() {
+                    engine.cartridge.tokens.stop_ids.clone()
+                } else {
+                    engine.cartridge.tokens.eos_ids.clone()
                 };
 
                 for (i, &si) in head_seq_indices.iter().enumerate() {
@@ -1909,7 +2864,8 @@ fn run_scheduler_loop(
                                 row,
                                 &mut seq.sampling,
                                 &seq.generated_tokens,
-                                seq.json_fsm.as_ref(),
+                                seq.constraint.as_ref(),
+                                &stop_ids,
                                 &engine.tokenizer,
                             )
                         } else {
@@ -1931,7 +2887,6 @@ fn run_scheduler_loop(
             }
         }
 
-        // Release KV blocks (retaining sealed full blocks in Radix LRU cache!) and free slots
         let mut i = 0;
         while i < active.len() {
             if active[i].finished {
@@ -1946,6 +2901,7 @@ fn run_scheduler_loop(
         let kvs = kv_alloc.stats();
         metrics.kv_blocks_active.store(kvs.active_blocks, Ordering::Relaxed);
         metrics.kv_blocks_cached.store(kvs.cached_blocks, Ordering::Relaxed);
+        metrics.kv_blocks_pinned.store(kvs.pinned_blocks, Ordering::Relaxed);
         metrics.kv_shared_refs.store(kvs.shared_refs, Ordering::Relaxed);
     }
 }

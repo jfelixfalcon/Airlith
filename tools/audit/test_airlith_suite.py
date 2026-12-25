@@ -71,10 +71,13 @@ def main() -> None:
             failed += 1
             print(f"[FAIL] {name}" + (f" -> {detail}" if detail else ""))
 
-    # 1. Health, split probes, and Prometheus /metrics
+    # 1. Health, split probes, authenticated /v1/status, and Prometheus /metrics
     st, h = req_json(f"{base}/health")
-    check("GET /health", st == 200 and isinstance(h, dict) and str(h.get("version", "")).startswith("0.6.") and h.get("kv_dtype") == "bf16",
+    check("GET /health", st == 200 and isinstance(h, dict) and bool(h.get("version")) and h.get("kv_dtype") == "bf16",
           f"version={h.get('version') if isinstance(h, dict) else st}, kv={h.get('kv_dtype') if isinstance(h, dict) else '?'}, crypto={h.get('crypto_integrity_verified') if isinstance(h, dict) else '?'}")
+    st_s, status_obj = req_json(f"{base}/v1/status", api_key=args.api_key)
+    check("GET /v1/status", st_s == 200 and isinstance(status_obj, dict) and "memory" in status_obj and "prefix_cache" in status_obj,
+          f"backend={status_obj.get('backend', {}).get('kind') if isinstance(status_obj, dict) else st_s}")
     st_l, _ = req_json(f"{base}/health/live")
     st_r, _ = req_json(f"{base}/health/ready")
     check("Split probes /health/live & /health/ready", st_l == 200 and st_r == 200, f"live={st_l}, ready={st_r}")
@@ -300,7 +303,20 @@ def main() -> None:
     check("Radix CoW Prefix Cache Sharing", all(s == 200 for s in statuses) and hits > 0 and reused > 0,
           f"hits={hits}, tokens_reused={reused}, cached_blocks={cached_blks}")
 
-    print(f"\n=== Airlith v0.6.0 CI SUITE SUMMARY: {passed} PASSED, {failed} FAILED ===")
+    # 8. W3C traceparent propagation + X-Trace-ID echo
+    tp_in = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    tp_req = urllib.request.Request(
+        validate_http_url(f"{base}/v1/status"),
+        headers={"traceparent": tp_in, **({"Authorization": f"Bearer {args.api_key}"} if args.api_key else {})},
+    )
+    with urllib.request.urlopen(tp_req, timeout=15) as tp_resp:
+        echo_tid = tp_resp.headers.get("X-Trace-ID", "")
+        echo_tp = tp_resp.headers.get("traceparent", "")
+    check("W3C traceparent + X-Trace-ID propagation",
+          echo_tid == "4bf92f3577b34da6a3ce929d0e0e4736" and echo_tp.startswith("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+          f"X-Trace-ID={echo_tid}")
+
+    print(f"\n=== Airlith v0.7.0 CI SUITE SUMMARY: {passed} PASSED, {failed} FAILED ===")
     sys.exit(0 if failed == 0 else 1)
 
 
